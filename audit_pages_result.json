@@ -1,0 +1,1045 @@
+[
+  {
+    "path": "frontend/src/pages/DashboardPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/CreateReturnPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/CreateServiceRecordPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/serviceHistoryStorage",
+      "../../lib/settingsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/CreateWarrantyClaimPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyClaimsStorage",
+      "../../lib/warrantyStorage",
+      "../../lib/settingsStorage"
+    ],
+    "has_fetch": false
+  },
+  {
+    "path": "frontend/src/pages/afterSales/CreateWarrantyPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyStorage",
+      "../../lib/settingsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/EditReturnPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/EditServiceRecordPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/serviceHistoryStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/EditWarrantyClaimPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyClaimsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/EditWarrantyPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/ReturnDetailsPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/returnsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/ReturnsRefundsPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/returnsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/ServiceHistoryPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/serviceHistoryStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/ServiceRecordDetailsPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/serviceHistoryStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/WarrantyClaimDetailsPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyClaimsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/WarrantyClaimsPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyClaimsStorage",
+      "../../lib/warrantyStorage",
+      "../../lib/serviceHistoryStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/WarrantyDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyClaimsStorage",
+      "../../lib/warrantyStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/afterSales/WarrantyRegistrationPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/warrantyStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/auth/LoginPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": false
+  },
+  {
+    "path": "frontend/src/pages/customers/CreditEligibilityPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerDirectoryPage.tsx",
+    "api": false,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerDocumentsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerInstallmentsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerPaymentHistoryPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerRegistrationPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": false
+  },
+  {
+    "path": "frontend/src/pages/customers/CustomerStatementsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/settingsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/EditCustomerPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/GuarantorDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/customers/GuarantorDirectoryPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/AssetDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/AssetManagementPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/BankAccountDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/CashBankManagementPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/cashTransfersStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/CashShiftsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/CashTransferDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/DeductionsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/ExpenseDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/ExpensesPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/SalaryAdvancesPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/StaffDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/StaffManagementPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/finance/StaffWalletsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/CollectionsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/DueArrearsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/InstallmentAccountDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/InstallmentAccountsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/InstallmentWizardPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/WaveOffDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/installments/WaveOffPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/CategoriesBrandsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/CreateProductPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/productStorage"
+    ],
+    "has_fetch": false
+  },
+  {
+    "path": "frontend/src/pages/inventory/CreatePurchaseOrderPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/purchaseOrderStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/CreateStockTransferPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/storeNetworkStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/CreateWarehousePage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/storeNetworkStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/EditProductPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/productStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/EditPurchaseOrderPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/purchaseOrderStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/ProductDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/batchStorage",
+      "../../lib/productStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/ProductsPage.tsx",
+    "api": false,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/productStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/PurchasesPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/purchaseOrderStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/StockAdjustmentDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/StockAdjustmentsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/StockManagementPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/batchStorage",
+      "../../lib/productStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/StockTransferDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/StockTransfersPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/SupplierDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/SuppliersPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/WarehouseDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/storeNetworkStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/inventory/WarehousesPage.tsx",
+    "api": false,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/storeNetworkStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/AuditLogsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/BranchDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/BranchManagementPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/PromotionsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/ReportsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/RolesPermissionsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/SmsManagementPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/UserDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/management/UserManagementPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/pos/PosPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/customerStorage",
+      "../../lib/productStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/CreatePreOrderPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/CreateQuotationPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/EditPreOrderPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/EditQuotationPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/PreOrderDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/PreOrdersPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/QuotationDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/quotations/QuotationsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/sales/SaleDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/sales/SalesHistoryPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/BackupMaintenancePage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/CompanyProfilePage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/settingsStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/GeneralSettingsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/InstallmentSchemesSettingsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/InterestPenaltiesPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/SmsGatewaySettingsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/settings/TaxRatesPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/CreateRoutePage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/settingsStorage",
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/DiscrepanciesPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/EditRoutePage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/EditTripPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/EditVehiclePage.tsx",
+    "api": false,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/FieldCockpitPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/FieldCollectionsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/LiveGpsTrackingPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/ReadyApprovalPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/RouteDetailsPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/RouteManagementPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/RouteNavigatorPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/StockReconciliationPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/TripCashierHandoverPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/TripDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/cashTransfersStorage",
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/TripManagementPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VanInventoryPage.tsx",
+    "api": true,
+    "mock": false,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VanPosPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VehicleDetailsPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VehicleLoadingPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/productStorage",
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VehiclesPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  },
+  {
+    "path": "frontend/src/pages/vehicles/VehicleUnloadingPage.tsx",
+    "api": true,
+    "mock": true,
+    "ls": false,
+    "storages": [
+      "../../lib/vehicleStorage"
+    ],
+    "has_fetch": true
+  }
+]
