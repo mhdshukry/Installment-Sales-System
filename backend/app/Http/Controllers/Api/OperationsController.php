@@ -1,0 +1,431 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Staff;
+use App\Models\Trip;
+use App\Services\AuditService;
+use App\Services\IdempotencyService;
+use App\Support\BranchAccess;
+use App\Support\Decimal;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Str;
+
+class OperationsController extends Controller
+{
+    private function scoped(Request $r, string $table)
+    {
+        $query = DB::table($table);
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        return $query;
+    }
+
+    public function expenses(Request $r)
+    {
+        Gate::authorize('expenses.view');
+
+        $query = DB::table('expenses as e')
+            ->leftJoin('expense_categories as ec', 'ec.id', '=', 'e.expense_category_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'e.branch_id')
+            ->leftJoin('trips as t', 't.id', '=', 'e.trip_id')
+            ->leftJoin('vehicles as vt', 'vt.id', '=', 't.vehicle_id')
+            ->leftJoin('vehicles as ve', 've.id', '=', 'e.vehicle_id')
+            ->leftJoin('users as u_creator', 'u_creator.id', '=', 'e.created_by')
+            ->leftJoin('users as u_approver', 'u_approver.id', '=', 'e.approved_by');
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('e.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        if ($r->filled('status')) {
+            $query->where('e.status', $r->input('status'));
+        }
+
+        if ($r->filled('category_id') || $r->filled('expense_category_id')) {
+            $catId = $r->input('category_id') ?: $r->input('expense_category_id');
+            $query->where('e.expense_category_id', $catId);
+        }
+
+        if ($r->filled('branch_id')) {
+            $query->where('e.branch_id', $r->input('branch_id'));
+        }
+
+        if ($r->filled('search')) {
+            $search = '%' . $r->input('search') . '%';
+            $query->where(function ($q) use ($search) {
+                $q->where('e.reference', 'like', $search)
+                  ->orWhere('e.description', 'like', $search)
+                  ->orWhere('e.payee', 'like', $search)
+                  ->orWhere('ec.name', 'like', $search)
+                  ->orWhere('ec.code', 'like', $search);
+            });
+        }
+
+        if ($r->filled('start_date')) {
+            $query->whereDate('e.expense_date', '>=', $r->input('start_date'));
+        }
+        if ($r->filled('end_date')) {
+            $query->whereDate('e.expense_date', '<=', $r->input('end_date'));
+        }
+
+        $records = $query->select(
+            'e.*',
+            'ec.name as category_name',
+            'ec.code as category_code',
+            'ec.gl_code as gl_code',
+            'ec.monthly_budget_cap as monthly_budget_cap',
+            'b.name as branch_name',
+            't.reference as trip_number',
+            DB::raw('COALESCE(ve.registration_number, vt.registration_number) as vehicle_reg'),
+            'u_creator.name as created_by_name',
+            'u_approver.name as approved_by_name'
+        )->latest('e.id')->paginate($r->integer('per_page', 50));
+
+        $records->getCollection()->transform(function ($item) {
+            $item->category = $item->category_name ?? 'General Expense';
+            $item->date = $item->expense_date;
+            return $item;
+        });
+
+        return response()->json($records);
+    }
+
+    public function showExpense(Request $r, int $id)
+    {
+        Gate::authorize('expenses.view');
+
+        $expense = DB::table('expenses as e')
+            ->leftJoin('expense_categories as ec', 'ec.id', '=', 'e.expense_category_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'e.branch_id')
+            ->leftJoin('trips as t', 't.id', '=', 'e.trip_id')
+            ->leftJoin('vehicles as vt', 'vt.id', '=', 't.vehicle_id')
+            ->leftJoin('vehicles as ve', 've.id', '=', 'e.vehicle_id')
+            ->leftJoin('users as u_creator', 'u_creator.id', '=', 'e.created_by')
+            ->leftJoin('users as u_approver', 'u_approver.id', '=', 'e.approved_by')
+            ->where('e.id', $id)
+            ->select(
+                'e.*',
+                'ec.name as category_name',
+                'ec.code as category_code',
+                'ec.gl_code as gl_code',
+                'ec.monthly_budget_cap as monthly_budget_cap',
+                'b.name as branch_name',
+                't.reference as trip_number',
+                DB::raw('COALESCE(ve.registration_number, vt.registration_number) as vehicle_reg'),
+                'u_creator.name as created_by_name',
+                'u_approver.name as approved_by_name'
+            )
+            ->first();
+
+        abort_unless($expense, 404, 'Expense voucher not found.');
+        BranchAccess::ensure($r->user(), $expense->branch_id);
+
+        $expense->category = $expense->category_name ?? 'General Expense';
+        $expense->date = $expense->expense_date;
+
+        return response()->json($expense);
+    }
+
+    public function expense(Request $r, IdempotencyService $keys)
+    {
+        Gate::authorize('expenses.create');
+
+        // Resolve branch_id if missing
+        if (!$r->has('branch_id')) {
+            if ($r->filled('branch_name')) {
+                $b = DB::table('branches')->where('name', 'like', '%' . $r->input('branch_name') . '%')->first();
+                if ($b) $r->merge(['branch_id' => $b->id]);
+            }
+            if (!$r->has('branch_id')) {
+                $b = $r->user()->branches()->first() ?? DB::table('branches')->first();
+                if ($b) $r->merge(['branch_id' => $b->id]);
+            }
+        }
+
+        // Support category_id param as expense_category_id
+        if ($r->filled('category_id') && !$r->has('expense_category_id')) {
+            $r->merge(['expense_category_id' => (int) $r->input('category_id')]);
+        }
+
+        // Resolve expense_category_id if missing
+        if (!$r->has('expense_category_id')) {
+            $catName = $r->input('category', 'Vehicle Fuel & Tolls');
+            $c = DB::table('expense_categories')->where('name', 'like', '%' . $catName . '%')->first();
+            if (!$c) {
+                $catId = DB::table('expense_categories')->insertGetId([
+                    'name' => $catName,
+                    'code' => 'EXP-' . Str::upper(Str::slug(substr($catName, 0, 8))),
+                    'monthly_budget_cap' => 100000.00,
+                    'active' => true,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+                $r->merge(['expense_category_id' => $catId]);
+            } else {
+                $r->merge(['expense_category_id' => $c->id]);
+            }
+        }
+
+        // Resolve vehicle_id from vehicle_reg or vehicle string if provided
+        if (!$r->has('vehicle_id')) {
+            $vReg = $r->input('vehicle_reg') ?: $r->input('vehicle');
+            if ($vReg) {
+                $veh = DB::table('vehicles')->where('registration_number', 'like', '%' . trim($vReg) . '%')->first();
+                if ($veh) $r->merge(['vehicle_id' => $veh->id]);
+            }
+        }
+
+        // Resolve receipt file upload if present
+        $receiptUrl = $r->input('receipt_url');
+        if ($r->hasFile('receipt')) {
+            $file = $r->file('receipt');
+            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
+            $destDir = public_path('receipts');
+            if (!file_exists($destDir)) {
+                @mkdir($destDir, 0755, true);
+            }
+            $file->move($destDir, $filename);
+            $receiptUrl = '/receipts/' . $filename;
+            $r->merge(['receipt_url' => $receiptUrl]);
+        }
+
+        if (!$r->has('idempotency_key')) {
+            $r->merge(['idempotency_key' => (string) Str::uuid()]);
+        }
+        if (!$r->has('method')) {
+            $r->merge(['method' => 'cash']);
+        }
+        if (!$r->has('expense_date')) {
+            $r->merge(['expense_date' => $r->input('date', now()->toDateString())]);
+        }
+
+        $data = $r->validate([
+            'branch_id' => 'required|integer|exists:branches,id',
+            'expense_category_id' => 'required|integer|exists:expense_categories,id',
+            'trip_id' => 'nullable|integer|exists:trips,id',
+            'vehicle_id' => 'nullable|integer|exists:vehicles,id',
+            'amount' => 'required|numeric|gt:0|max:99999999|decimal:0,2',
+            'method' => 'required|in:cash,card,bank_transfer,cheque,petty_cash',
+            'expense_date' => 'required|date_format:Y-m-d|before_or_equal:today',
+            'payee' => 'nullable|string|max:255',
+            'receipt_url' => 'nullable|string|max:500',
+            'description' => 'required|string|min:3|max:2000',
+            'idempotency_key' => 'required|uuid',
+        ]);
+
+        BranchAccess::ensure($r->user(), $data['branch_id']);
+        if (! empty($data['trip_id'])) {
+            abort_unless(Trip::findOrFail($data['trip_id'])->branch_id === (int) $data['branch_id'], 422, 'Trip belongs to another branch.');
+        }
+
+        return response()->json($keys->run($r->user(), 'expenses.create', $data['idempotency_key'], $data, function () use ($r, $data) {
+            $row = collect($data)->except('idempotency_key')->all();
+            $row['amount'] = Decimal::format(Decimal::scaled((string) $row['amount']));
+            $id = DB::table('expenses')->insertGetId($row + [
+                'reference' => 'EXP-' . date('Ymd') . '-' . Str::upper(Str::random(4)),
+                'created_by' => $r->user()->id,
+                'status' => 'pending',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            app(AuditService::class)->record($r->user()->id, $data['branch_id'], 'expenses.create', 'expense', $id);
+
+            return (array) DB::table('expenses')->find($id);
+        }), 201);
+    }
+
+    public function updateExpense(Request $r, int $id)
+    {
+        Gate::authorize('expenses.update');
+        $expense = DB::table('expenses')->where('id', $id)->first();
+        abort_unless($expense, 404, 'Expense not found');
+        BranchAccess::ensure($r->user(), $expense->branch_id);
+        abort_unless($expense->status === 'pending', 409, 'Approved expenses are immutable; use a reversal workflow.');
+
+        $updates = [];
+        if ($r->filled('amount')) {
+            $updates['amount'] = Decimal::format(Decimal::scaled((string) $r->input('amount')));
+        }
+        if ($r->filled('description')) {
+            $updates['description'] = $r->input('description');
+        }
+        if ($r->filled('payee')) {
+            $updates['payee'] = $r->input('payee');
+        }
+        if ($r->filled('method')) {
+            $updates['method'] = $r->input('method');
+        }
+        if ($r->filled('expense_date') || $r->filled('date')) {
+            $updates['expense_date'] = $r->input('expense_date') ?: $r->input('date');
+        }
+        if ($r->filled('branch_id')) {
+            $updates['branch_id'] = (int) $r->input('branch_id');
+        }
+        if ($r->filled('category_id') || $r->filled('expense_category_id')) {
+            $updates['expense_category_id'] = (int) ($r->input('category_id') ?: $r->input('expense_category_id'));
+        } elseif ($r->filled('category')) {
+            $cat = DB::table('expense_categories')->where('name', $r->input('category'))->first();
+            if ($cat) $updates['expense_category_id'] = $cat->id;
+        }
+
+        if ($r->has('vehicle_id')) {
+            $updates['vehicle_id'] = $r->input('vehicle_id') ? (int) $r->input('vehicle_id') : null;
+        } elseif ($r->filled('vehicle_reg') || $r->filled('vehicle')) {
+            $vReg = $r->input('vehicle_reg') ?: $r->input('vehicle');
+            $veh = DB::table('vehicles')->where('registration_number', 'like', '%' . trim($vReg) . '%')->first();
+            if ($veh) $updates['vehicle_id'] = $veh->id;
+        }
+
+        if ($r->hasFile('receipt')) {
+            $file = $r->file('receipt');
+            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
+            $destDir = public_path('receipts');
+            if (!file_exists($destDir)) {
+                @mkdir($destDir, 0755, true);
+            }
+            $file->move($destDir, $filename);
+            $updates['receipt_url'] = '/receipts/' . $filename;
+        } elseif ($r->has('receipt_url')) {
+            $updates['receipt_url'] = $r->input('receipt_url');
+        }
+
+        if (!empty($updates)) {
+            $updates['updated_at'] = now();
+            DB::table('expenses')->where('id', $id)->update($updates);
+        }
+
+        return response()->json(DB::table('expenses')->find($id));
+    }
+
+    public function uploadReceipt(Request $r)
+    {
+        Gate::authorize('expenses.create');
+        $r->validate([
+            'receipt' => 'required|file|mimes:jpg,jpeg,png,webp,pdf|max:10240',
+        ]);
+
+        $file = $r->file('receipt');
+        $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
+        $destDir = public_path('receipts');
+        if (!file_exists($destDir)) {
+            @mkdir($destDir, 0755, true);
+        }
+        $file->move($destDir, $filename);
+
+        return response()->json([
+            'url' => '/receipts/' . $filename,
+            'filename' => $file->getClientOriginalName(),
+        ], 201);
+    }
+
+    public function deleteExpense(Request $r, int $id)
+    {
+        Gate::authorize('expenses.update');
+        $expense = DB::table('expenses')->where('id', $id)->first();
+        abort_unless($expense, 404, 'Expense not found');
+        BranchAccess::ensure($r->user(), $expense->branch_id);
+        abort_unless($expense->status === 'pending', 409, 'Approved expenses are immutable; use a reversal workflow.');
+
+        DB::table('expenses')->where('id', $id)->delete();
+        return response()->json(['message' => 'Expense deleted successfully']);
+    }
+
+    public function approveExpense(Request $r, int $id, IdempotencyService $keys)
+    {
+        Gate::authorize('expenses.approve');
+        if (!$r->has('idempotency_key')) {
+            $r->merge(['idempotency_key' => (string) Str::uuid()]);
+        }
+        $data = $r->validate(['idempotency_key' => 'required|uuid']);
+
+        return $keys->run($r->user(), 'expenses.approve', $data['idempotency_key'], ['expense_id' => $id], function () use ($r, $id) {
+            $row = $this->scoped($r, 'expenses')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($row, 404);
+            abort_if($row->created_by === $r->user()->id, 403, 'Maker cannot approve their own expense.');
+            abort_unless($row->status === 'pending', 409, 'Expense already processed.');
+            DB::table('expenses')->where('id', $id)->update(['status' => 'approved', 'approved_by' => $r->user()->id, 'updated_at' => now()]);
+            app(AuditService::class)->record($r->user()->id, $row->branch_id, 'expenses.approve', 'expense', $id);
+
+            return ['id' => $id, 'status' => 'approved'];
+        });
+    }
+
+    public function assets(Request $r)
+    {
+        Gate::authorize('assets.view');
+
+        return $this->scoped($r, 'assets')->latest('id')->paginate(25);
+    }
+
+    public function assetShow(Request $r, int $id)
+    {
+        Gate::authorize('assets.view');
+        $asset = $this->scoped($r, 'assets')->where('id', $id)->first();
+        abort_unless($asset, 404, 'Asset not found.');
+
+        return response()->json($asset);
+    }
+
+    public function assetUpdate(Request $r, int $id)
+    {
+        Gate::authorize('assets.update');
+        $asset = $this->scoped($r, 'assets')->where('id', $id)->first();
+        abort_unless($asset, 404, 'Asset not found.');
+        abort_if($asset->status === 'disposed', 409, 'Disposed assets cannot be edited.');
+        $data = $r->validate([
+            'code' => 'sometimes|string|max:40|unique:assets,code,'.$id,
+            'name' => 'sometimes|string|max:255',
+            'purchased_on' => 'sometimes|date_format:Y-m-d|before_or_equal:today',
+            'purchase_cost' => 'sometimes|numeric|min:0|max:99999999|decimal:0,2',
+            'staff_id' => 'nullable|integer|exists:staff,id',
+        ]);
+        if (isset($data['staff_id'])) {
+            abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === (int) $asset->branch_id, 422, 'Staff belongs to another branch.');
+        }
+        DB::table('assets')->where('id', $id)->update($data + ['updated_at' => now()]);
+
+        return response()->json(DB::table('assets')->find($id));
+    }
+
+    public function asset(Request $r)
+    {
+        Gate::authorize('assets.create');
+        $data = $r->validate(['branch_id' => 'required|integer|exists:branches,id', 'code' => 'required|string|max:40|unique:assets,code', 'name' => 'required|string|max:255',
+            'purchased_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'purchase_cost' => 'required|numeric|min:0|max:99999999|decimal:0,2', 'staff_id' => 'nullable|integer|exists:staff,id']);
+        BranchAccess::ensure($r->user(), $data['branch_id']);
+        if (! empty($data['staff_id'])) {
+            abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === (int) $data['branch_id'], 422, 'Staff belongs to another branch.');
+        }
+
+        return DB::transaction(function () use ($r, $data) {
+            $id = DB::table('assets')->insertGetId($data + ['status' => 'active', 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('asset_events')->insert(['asset_id' => $id, 'actor_id' => $r->user()->id, 'type' => 'registered', 'note' => 'Asset registered', 'created_at' => now()]);
+            app(AuditService::class)->record($r->user()->id, $data['branch_id'], 'assets.create', 'asset', $id);
+
+            return response()->json(DB::table('assets')->find($id), 201);
+        });
+    }
+
+    public function assetStatus(Request $r, int $id)
+    {
+        Gate::authorize('assets.update');
+        $data = $r->validate(['status' => 'required|in:active,maintenance,disposed', 'note' => 'required|string|min:5|max:2000']);
+
+        return DB::transaction(function () use ($r, $id, $data) {
+            $asset = $this->scoped($r, 'assets')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($asset, 404);
+            abort_if($asset->status === 'disposed', 409, 'Disposed assets cannot be reopened.');
+            DB::table('assets')->where('id', $id)->update(['status' => $data['status'], 'updated_at' => now()]);
+            DB::table('asset_events')->insert(['asset_id' => $id, 'actor_id' => $r->user()->id, 'type' => $data['status'], 'note' => $data['note'], 'created_at' => now()]);
+            app(AuditService::class)->record($r->user()->id, $asset->branch_id, 'assets.status', 'asset', $id, $data);
+
+            return response()->noContent();
+        });
+    }
+}
