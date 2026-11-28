@@ -19,7 +19,8 @@ class OrderController extends Controller
             $query->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
         }
 
-        $orders = $query->latest('id')->paginate(25);
+        $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
+        $orders = $query->latest('id')->paginate($perPage);
         $ids = $orders->getCollection()->pluck('id');
         $customers = DB::table('customers')->whereIn('id', $orders->getCollection()->pluck('customer_id'))->select('id', 'name', 'phone', 'identity_number')->get()->keyBy('id');
 
@@ -68,13 +69,23 @@ class OrderController extends Controller
         $items = DB::table($table . ' as i')
             ->join('products as p', 'p.id', '=', 'i.product_id')
             ->where('i.' . $foreign, $id)
-            ->select('i.*', 'p.name as product_name', 'p.sku')
+            ->select('i.*', 'p.name as product_name', 'p.name as name', 'p.sku', 'i.unit_price as price', 'i.line_total as total')
             ->get();
         $customer = DB::table('customers')->where('id', $order->customer_id)->first();
+        $branch = DB::table('branches')->where('id', $order->branch_id)->first(['id', 'name', 'address', 'phone']);
 
-        $extra = ['items' => $items, 'customer' => $customer];
+        $extra = [
+            'items' => $items,
+            'customer' => $customer,
+            'branch' => $branch,
+            'customer_name' => $customer?->name,
+            'customer_phone' => $customer?->phone,
+            'customer_nic' => $customer?->identity_number,
+        ];
         if ($type === 'pre_orders') {
-            $extra['deposit_amount'] = bcadd((string) (DB::table('pre_order_deposits')->where('pre_order_id', $id)->value('amount') ?? '0'), '0', 2);
+            $depositRow = DB::table('pre_order_deposits')->where('pre_order_id', $id)->first();
+            $extra['deposit'] = $depositRow;
+            $extra['deposit_amount'] = bcadd((string) ($depositRow?->amount ?? '0'), '0', 2);
             $extra['product_name'] = $items->pluck('product_name')->unique()->implode(', ');
             $extra['quantity'] = $items->reduce(fn ($sum, $line) => bcadd($sum, (string) $line->quantity, 3), '0.000');
         }
@@ -100,7 +111,13 @@ class OrderController extends Controller
     public function store(Request $r, string $type, OrderService $service)
     {
         $rules = ['customer_id' => 'required|integer|exists:customers,id', 'inventory_location_id' => 'required|integer|exists:inventory_locations,id', 'terms' => 'required|string|max:4000',
-            'items' => 'required|array|min:1|max:100', 'items.*.product_id' => 'required|integer|distinct|exists:products,id', 'items.*.quantity' => 'required|numeric|gt:0|max:100000|decimal:0,3', 'idempotency_key' => 'required|uuid'];
+            'items' => 'required|array|min:1|max:100', 'items.*.product_id' => 'required|integer|distinct|exists:products,id', 'items.*.quantity' => 'required|numeric|gt:0|max:100000|decimal:0,3',
+            'items.*.unit_price' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'order_discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'apply_vat' => 'sometimes|boolean',
+            'internal_remarks' => 'sometimes|nullable|string|max:2000',
+            'idempotency_key' => 'required|uuid'];
         $rules[$type === 'quotations' ? 'valid_until' : 'expected_on'] = 'required|date_format:Y-m-d|after_or_equal:today';
         if ($type === 'pre_orders') {
             $rules += ['deposit' => 'sometimes|array', 'deposit.amount' => 'required_with:deposit|numeric|gt:0|max:99999999|decimal:0,2', 'deposit.method' => 'required_with:deposit|in:cash,card,bank_transfer', 'deposit.external_reference' => ['nullable', Rule::requiredIf(fn () => $r->has('deposit') && $r->input('deposit.method') !== 'cash'), 'string', 'max:255']];
@@ -141,6 +158,8 @@ class OrderController extends Controller
             'items' => 'sometimes|array|min:1|max:100',
             'items.*.product_id' => 'required_with:items|integer|distinct|exists:products,id',
             'items.*.quantity' => 'required_with:items|numeric|gt:0|max:100000|decimal:0,3',
+            'items.*.unit_price' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
         ];
         $rules[$type === 'quotations' ? 'valid_until' : 'expected_on'] = 'sometimes|nullable|date_format:Y-m-d|after_or_equal:today';
 
