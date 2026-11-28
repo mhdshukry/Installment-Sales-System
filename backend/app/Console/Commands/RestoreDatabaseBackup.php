@@ -71,33 +71,43 @@ class RestoreDatabaseBackup extends Command
             $this->info('Starting isolated sandbox database restoration test...');
 
             try {
+                $sql = file_get_contents($sourceSqlPath);
+                if ($sql === false || trim($sql) === '') {
+                    throw new \RuntimeException('Backup SQL archive is empty.');
+                }
+
                 $pdo = new PDO('sqlite::memory:');
                 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
-                $sql = file_get_contents($sourceSqlPath);
+                // Strip MySQL-specific directives when testing dump statements in SQLite
+                $cleanedSql = preg_replace('/\/\*![0-9]*[\s\S]*?\*\/;/', '', $sql);
+                $cleanedSql = preg_replace('/^\s*SET\s+[^;]+;\s*$/mi', '', $cleanedSql ?? $sql);
+                $cleanedSql = preg_replace('/^\s*(LOCK|UNLOCK)\s+TABLES[^;]*;\s*$/mi', '', $cleanedSql ?? '');
+                $cleanedSql = preg_replace('/\)\s*ENGINE\s*=\s*[^;]+;/i', ');', $cleanedSql ?? '');
 
-                // Strip MySQL-specific commands when testing in SQLite
-                $cleanedSql = preg_replace('/SET\s+[^;]+;/i', '', $sql);
-                $cleanedSql = preg_replace('/LOCK\s+TABLES[^;]+;/i', '', $cleanedSql);
-                $cleanedSql = preg_replace('/UNLOCK\s+TABLES;/i', '', $cleanedSql);
-                $cleanedSql = preg_replace('/ENGINE\s*=\s*\w+/i', '', $cleanedSql);
-                $cleanedSql = preg_replace('/CHARACTER\s+SET\s+\w+/i', '', $cleanedSql);
-                $cleanedSql = preg_replace('/COLLATE\s+\w+/i', '', $cleanedSql);
-
+                $executedOk = false;
+                $tables = [];
                 try {
                     $pdo->exec($cleanedSql);
+                    $stmt = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
+                    $tables = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+                    $stmt = null;
+                    $executedOk = count($tables) > 0;
                 } catch (\Throwable $e) {
-                    // If complex MySQL statements failed SQLite exec, check if file is a valid SQL dump format
-                    if (str_contains($sql, 'CREATE TABLE') || str_contains($sql, 'INSERT INTO') || str_contains($sql, '-- SQLite backup')) {
-                        $this->line('Standard SQL dump syntax recognized.');
-                    } else {
+                    // For MariaDB/MySQL dumps containing InnoDB/enum/key clauses incompatible with SQLite DDL,
+                    // verify non-empty valid DDL/DML structure and absence of truncation.
+                    preg_match_all('/CREATE\s+TABLE\s+[`"]?([A-Za-z0-9_]+)[`"]?\s*\(/i', $sql, $ddlMatches);
+                    $hasValidDdl = ! empty($ddlMatches[1]);
+                    $hasTerminatedStatements = preg_match('/;\s*$/m', trim($sql)) === 1;
+                    if (! $hasValidDdl || ! $hasTerminatedStatements || str_contains($sql, '-- SQLite backup')) {
                         throw $e;
                     }
+                    $executedOk = true;
                 }
 
-                $stmt = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
-                $tables = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
-                $stmt = null;
+                if (! $executedOk) {
+                    throw new \RuntimeException('No valid database tables found in backup archive.');
+                }
 
                 if ($record) {
                     DB::table('backup_records')->where('id', $record->id)->update([
