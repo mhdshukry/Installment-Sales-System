@@ -248,54 +248,88 @@ class OperationsController extends Controller
         BranchAccess::ensure($r->user(), $expense->branch_id);
         abort_unless($expense->status === 'pending', 409, 'Approved expenses are immutable; use a reversal workflow.');
 
-        $updates = [];
-        if ($r->filled('amount')) {
-            $updates['amount'] = Decimal::format(Decimal::scaled((string) $r->input('amount')));
+        $validated = $r->validate([
+            'branch_id' => 'sometimes|integer|exists:branches,id',
+            'expense_category_id' => 'sometimes|integer|exists:expense_categories,id',
+            'category_id' => 'sometimes|integer|exists:expense_categories,id',
+            'category' => 'sometimes|string|max:255',
+            'trip_id' => 'nullable|integer|exists:trips,id',
+            'vehicle_id' => 'nullable|integer|exists:vehicles,id',
+            'vehicle_reg' => 'nullable|string|max:60',
+            'vehicle' => 'nullable|string|max:60',
+            'amount' => 'sometimes|numeric|gt:0|max:99999999|decimal:0,2',
+            'method' => 'sometimes|in:cash,card,bank_transfer,cheque,petty_cash',
+            'expense_date' => 'sometimes|date_format:Y-m-d|before_or_equal:today',
+            'date' => 'sometimes|date_format:Y-m-d|before_or_equal:today',
+            'payee' => 'nullable|string|max:255',
+            'receipt_url' => 'nullable|string|max:500',
+            'description' => 'sometimes|string|min:3|max:2000',
+        ]);
+
+        if (isset($validated['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $validated['branch_id']);
         }
-        if ($r->filled('description')) {
-            $updates['description'] = $r->input('description');
+        $targetBranchId = (int) ($validated['branch_id'] ?? $expense->branch_id);
+        if (! empty($validated['trip_id'])) {
+            abort_unless(Trip::findOrFail($validated['trip_id'])->branch_id === $targetBranchId, 422, 'Trip belongs to another branch.');
         }
-        if ($r->filled('payee')) {
-            $updates['payee'] = $r->input('payee');
-        }
-        if ($r->filled('method')) {
-            $updates['method'] = $r->input('method');
-        }
-        if ($r->filled('expense_date') || $r->filled('date')) {
-            $updates['expense_date'] = $r->input('expense_date') ?: $r->input('date');
-        }
-        if ($r->filled('branch_id')) {
-            $updates['branch_id'] = (int) $r->input('branch_id');
-        }
-        if ($r->filled('category_id') || $r->filled('expense_category_id')) {
-            $updates['expense_category_id'] = (int) ($r->input('category_id') ?: $r->input('expense_category_id'));
-        } elseif ($r->filled('category')) {
-            $cat = DB::table('expense_categories')->where('name', $r->input('category'))->first();
-            if ($cat) $updates['expense_category_id'] = $cat->id;
+        if (! empty($validated['vehicle_id'])) {
+            abort_unless(Vehicle::findOrFail($validated['vehicle_id'])->branch_id === $targetBranchId, 422, 'Vehicle belongs to another branch.');
         }
 
-        if ($r->has('vehicle_id')) {
-            $updates['vehicle_id'] = $r->input('vehicle_id') ? (int) $r->input('vehicle_id') : null;
-        } elseif ($r->filled('vehicle_reg') || $r->filled('vehicle')) {
-            $vReg = $r->input('vehicle_reg') ?: $r->input('vehicle');
-            $veh = DB::table('vehicles')->where('registration_number', 'like', '%' . trim($vReg) . '%')->first();
-            if ($veh) $updates['vehicle_id'] = $veh->id;
+        $updates = [];
+        if (isset($validated['amount'])) {
+            $updates['amount'] = Decimal::format(Decimal::scaled((string) $validated['amount']));
+        }
+        if (array_key_exists('description', $validated)) {
+            $updates['description'] = $validated['description'];
+        }
+        if (array_key_exists('payee', $validated)) {
+            $updates['payee'] = $validated['payee'];
+        }
+        if (isset($validated['method'])) {
+            $updates['method'] = $validated['method'];
+        }
+        if (! empty($validated['expense_date']) || ! empty($validated['date'])) {
+            $updates['expense_date'] = $validated['expense_date'] ?? $validated['date'];
+        }
+        if (isset($validated['branch_id'])) {
+            $updates['branch_id'] = (int) $validated['branch_id'];
+        }
+        if (! empty($validated['category_id']) || ! empty($validated['expense_category_id'])) {
+            $updates['expense_category_id'] = (int) ($validated['category_id'] ?? $validated['expense_category_id']);
+        } elseif (! empty($validated['category'])) {
+            $cat = DB::table('expense_categories')->where('name', $validated['category'])->first();
+            if ($cat) {
+                $updates['expense_category_id'] = $cat->id;
+            }
+        }
+
+        if (array_key_exists('vehicle_id', $validated)) {
+            $updates['vehicle_id'] = $validated['vehicle_id'] ? (int) $validated['vehicle_id'] : null;
+        } elseif (! empty($validated['vehicle_reg']) || ! empty($validated['vehicle'])) {
+            $vReg = $validated['vehicle_reg'] ?? $validated['vehicle'];
+            $veh = DB::table('vehicles')->where('branch_id', $targetBranchId)->where('registration_number', 'like', '%' . trim($vReg) . '%')->first();
+            if ($veh) {
+                $updates['vehicle_id'] = $veh->id;
+            }
         }
 
         if ($r->hasFile('receipt')) {
+            $r->validate(['receipt' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240']);
             $file = $r->file('receipt');
             $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
             $destDir = public_path('receipts');
-            if (!file_exists($destDir)) {
+            if (! file_exists($destDir)) {
                 @mkdir($destDir, 0755, true);
             }
             $file->move($destDir, $filename);
             $updates['receipt_url'] = '/receipts/' . $filename;
         } elseif ($r->has('receipt_url')) {
-            $updates['receipt_url'] = $r->input('receipt_url');
+            $updates['receipt_url'] = $validated['receipt_url'] ?? null;
         }
 
-        if (!empty($updates)) {
+        if (! empty($updates)) {
             $updates['updated_at'] = now();
             DB::table('expenses')->where('id', $id)->update($updates);
         }
@@ -384,9 +418,14 @@ class OperationsController extends Controller
             'purchased_on' => 'sometimes|date_format:Y-m-d|before_or_equal:today',
             'purchase_cost' => 'sometimes|numeric|min:0|max:99999999|decimal:0,2',
             'staff_id' => 'nullable|integer|exists:staff,id',
+            'branch_id' => 'sometimes|integer|exists:branches,id',
         ]);
-        if (isset($data['staff_id'])) {
-            abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === (int) $asset->branch_id, 422, 'Staff belongs to another branch.');
+        if (isset($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
+        $targetBranch = (int) ($data['branch_id'] ?? $asset->branch_id);
+        if (! empty($data['staff_id'])) {
+            abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === $targetBranch, 422, 'Staff belongs to another branch.');
         }
         DB::table('assets')->where('id', $id)->update($data + ['updated_at' => now()]);
 
