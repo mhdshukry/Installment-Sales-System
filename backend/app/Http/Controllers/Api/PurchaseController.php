@@ -1,0 +1,97 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Purchase;
+use App\Services\PurchaseService;
+use App\Support\BranchAccess;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
+
+class PurchaseController extends Controller
+{
+    public function index(Request $r)
+    {
+        Gate::authorize('purchases.view');
+
+        $perPage = (int) $r->query('per_page', 50);
+
+        $query = BranchAccess::query(Purchase::query(), $r->user())
+            ->with(['supplier:id,name,code', 'warehouse:id,name,code', 'creator:id,name', 'approver:id,name'])
+            ->withCount('items');
+
+        if ($r->filled('supplier_id')) {
+            $query->where('supplier_id', (int) $r->query('supplier_id'));
+        }
+        if ($r->filled('warehouse_id')) {
+            $query->where('warehouse_id', (int) $r->query('warehouse_id'));
+        }
+        if ($r->filled('status')) {
+            $query->where('status', (string) $r->query('status'));
+        }
+
+        return $query->latest('id')->paginate($perPage);
+    }
+
+    public function show(Request $r, int $id)
+    {
+        Gate::authorize('purchases.view');
+
+        return BranchAccess::query(Purchase::query(), $r->user())
+            ->with(['items.product', 'supplier', 'warehouse', 'creator', 'approver'])
+            ->findOrFail($id);
+    }
+
+    public function store(Request $r, PurchaseService $service, ?int $id = null)
+    {
+        $data = $r->validate([
+            'warehouse_id' => 'required|integer|exists:warehouses,id',
+            'supplier_id' => 'required|integer|exists:suppliers,id',
+            'supplier_invoice' => 'nullable|string|max:255',
+            'is_draft' => 'sometimes|boolean',
+            'notes' => 'nullable|string|max:2000',
+            'terms_conditions' => 'nullable|string|max:4000',
+            'order_date' => 'nullable|date_format:Y-m-d',
+            'expected_on' => 'nullable|date_format:Y-m-d',
+            'payment_terms' => 'nullable|string|max:100',
+            'shipping_method' => 'nullable|string|max:100',
+            'priority' => 'nullable|in:standard,high,urgent',
+            'shipping_fee' => 'sometimes|nullable|numeric|min:0|max:9999999|decimal:0,2',
+            'vat_rate' => 'sometimes|nullable|numeric|min:0|max:100|decimal:0,2',
+            'revision' => $id ? 'required|integer|min:1' : 'sometimes|integer|min:1',
+            'items' => 'required|array|min:1|max:100',
+            'items.*.product_id' => 'required|integer|distinct|exists:products,id',
+            'items.*.quantity' => 'required|numeric|gt:0|max:100000|decimal:0,3',
+            'items.*.unit_cost' => 'required|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.discount_percent' => 'sometimes|nullable|numeric|min:0|max:100|decimal:0,2',
+            'idempotency_key' => 'required|uuid',
+        ] + \App\Support\TrackingRules::for('items.*.tracking'));
+
+        return response()->json($service->create($r->user(), $data, $id), $id ? 200 : 201);
+    }
+
+    public function receive(Request $r, int $id, PurchaseService $service)
+    {
+        $data = $r->validate(['idempotency_key' => 'required|uuid']);
+
+        return $service->receive($r->user(), $id, $data['idempotency_key']);
+    }
+
+    public function destroy(Request $r, int $id)
+    {
+        Gate::authorize('purchases.create');
+        $purchase = BranchAccess::query(Purchase::query(), $r->user())->findOrFail($id);
+
+        if (! $purchase->is_draft && $purchase->status !== 'draft') {
+            return response()->json(['message' => 'Only draft purchase orders can be deleted.'], 422);
+        }
+
+        \Illuminate\Support\Facades\DB::transaction(function () use ($purchase) {
+            $purchase->items()->delete();
+            $purchase->delete();
+        });
+
+        return response()->json(['message' => 'Draft purchase order deleted successfully.']);
+    }
+}
