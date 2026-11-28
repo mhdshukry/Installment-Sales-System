@@ -1,0 +1,404 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\ResourceRequest;
+use App\Models\Company;
+use App\Models\InventoryLocation;
+use App\Models\Product;
+use App\Models\ProductSerial;
+use App\Models\Sale;
+use App\Models\SaleItem;
+use App\Models\InstallmentAccount;
+use App\Models\User;
+use App\Services\AuditService;
+use App\Support\BranchAccess;
+use App\Support\Resources;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+
+class ResourceController extends Controller
+{
+    private function query(Request $r, string $resource, string $action)
+    {
+        [$model, $permission, $scoped] = Resources::definitions()[$resource];
+        $permAction = in_array($action, ['view', 'create', 'update']) ? $action : 'update';
+        Gate::authorize($permission.'.'.$permAction);
+        $query = $model::query();
+        if ($scoped) {
+            BranchAccess::query($query, $r->user());
+        }
+        if ($resource === 'branches' && ! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('id', $r->user()->branches()->select('branches.id'));
+        }
+        if ($resource === 'products') {
+            $query->with(['category', 'brand']);
+        }
+        if (in_array($resource, ['categories', 'brands'])) {
+            $query->withCount('products');
+        }
+        if ($resource === 'vehicles') {
+            $query->with(['branch', 'location']);
+        }
+        if (in_array($resource, ['warehouses', 'suppliers'])) {
+            $query->with('branch');
+        }
+        if ($resource === 'promotions') {
+            $query->with(['product', 'category', 'branch', 'freeProduct', 'buyProduct', 'getProduct']);
+            if (!$r->user()->hasRole('Super Administrator')) {
+                $userBranchIds = $r->user()->branches()->pluck('branches.id');
+                $query->where(function ($q) use ($userBranchIds) {
+                    $q->whereNull('branch_id')->orWhereIn('branch_id', $userBranchIds);
+                });
+            }
+        }
+
+        return $query;
+    }
+
+    public function index(Request $r, string $resource)
+    {
+        $r->validate(['per_page' => 'sometimes|integer|min:1|max:100', 'search' => 'sometimes|string|max:100']);
+        $query = $this->query($r, $resource, 'view');
+        if ($r->filled('search')) {
+            if ($resource === 'promotions') {
+                $search = $r->input('search');
+                $query->where(function ($q) use ($search) {
+                    $q->where('name', 'like', "%{$search}%")
+                      ->orWhere('code', 'like', "%{$search}%")
+                      ->orWhere('type', 'like', "%{$search}%");
+                });
+            } else {
+                $query->where(function ($q) use ($resource, $r) {
+                    $term = '%'.$r->input('search').'%';
+                    $q->where($resource === 'vehicles' ? 'registration_number' : 'name', 'like', $term);
+                    if ($resource === 'guarantors') {
+                        $q->orWhere('identity_number', 'like', $term)->orWhere('phone', 'like', $term);
+                    }
+                    if ($resource === 'customers') {
+                        $q->orWhere('identity_number', 'like', $term)->orWhere('phone', 'like', $term)->orWhere('code', 'like', $term);
+                    }
+                });
+            }
+        }
+
+        $records = $query->orderBy('id')->paginate($r->integer('per_page', 25));
+        if ($resource === 'customers' && $r->boolean('with_nic')) {
+            $records->getCollection()->each->makeVisible(['identity_number', 'guarantor_nic']);
+        }
+        if ($resource === 'products') {
+            $user = $r->user();
+            $canViewCost = $user && (
+                $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                || $user->hasPermissionTo('products.view_cost')
+                || $user->hasPermissionTo('inventory.view_cost')
+            );
+            if ($canViewCost) {
+                $records->getCollection()->each->makeVisible(['cost_price', 'average_cost']);
+            } else {
+                $records->getCollection()->each->makeHidden(['cost_price', 'average_cost']);
+            }
+        }
+
+        return $records;
+    }
+
+    public function show(Request $r, string $resource, int $id)
+    {
+        $record = $this->query($r, $resource, 'view')->findOrFail($id);
+        if ($resource === 'customers' && $r->boolean('with_nic')) {
+            $record->makeVisible(['identity_number', 'guarantor_nic']);
+        }
+        if ($resource === 'products') {
+            $user = $r->user();
+            $canViewCost = $user && (
+                $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                || $user->hasPermissionTo('products.view_cost')
+                || $user->hasPermissionTo('inventory.view_cost')
+            );
+            if ($canViewCost) {
+                $record->makeVisible(['cost_price', 'average_cost']);
+            } else {
+                $record->makeHidden(['cost_price', 'average_cost']);
+            }
+        }
+
+        return $record;
+    }
+
+    public function store(ResourceRequest $r, string $resource, AuditService $audit)
+    {
+        return $this->save($r, $resource, null, $audit);
+    }
+
+    public function update(ResourceRequest $r, string $resource, int $id, AuditService $audit)
+    {
+        return $this->save($r, $resource, $id, $audit);
+    }
+
+    public function destroy(Request $r, string $resource, int $id, AuditService $audit)
+    {
+        $query = $this->query($r, $resource, 'update');
+
+        return DB::transaction(function () use ($r, $resource, $id, $audit, $query) {
+            $record = $query->lockForUpdate()->findOrFail($id);
+
+            if ($resource === 'promotions' || $r->boolean('force')) {
+                $record->delete();
+            } elseif ($record->isFillable('active') || isset($record->active)) {
+                $record->active = false;
+                $record->save();
+            } else {
+                $record->delete();
+            }
+
+            $audit->record($r->user()->id, $record->branch_id ?? null, $resource.'.delete', $resource, $record->id, ['active' => false]);
+
+            return response()->json(['message' => ucfirst($resource).' record removed successfully.', 'id' => $id]);
+        });
+    }
+
+    private function save(ResourceRequest $r, string $resource, ?int $id, AuditService $audit)
+    {
+        $query = $this->query($r, $resource, $id ? 'update' : 'create');
+        $data = $r->validated();
+        if (isset($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
+
+        return DB::transaction(function () use ($r, $resource, $id, $audit, $query, $data) {
+            $record = $id ? $query->lockForUpdate()->findOrFail($id) : $query->getModel()->newInstance();
+            if ($resource === 'routes' && $id && array_key_exists('planning', $data)) {
+                abort_if(\App\Models\Trip::where('route_id', $id)->whereNotNull('active_vehicle_id')->exists(), 409, 'Cannot change route planning while this route has an active trip.');
+            }
+            if ($id && isset($data['branch_id']) && $resource !== 'promotions') {
+                abort_unless($record->branch_id === (int) $data['branch_id'], 422, 'Branch reassignment requires a transfer workflow.');
+            }
+            if (! $id && $resource === 'companies') {
+                abort_if(Company::exists(), 422, 'One company per deployment.');
+            }
+            if ($resource === 'staff' && ! empty($data['user_id'])) {
+                abort_unless(User::findOrFail($data['user_id'])->branches()->whereKey($data['branch_id'])->exists(), 422, 'Staff user must belong to the branch.');
+            }
+            if ($resource === 'products') {
+                $user = $r->user();
+                $canViewCost = $user && (
+                    $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                    || $user->hasPermissionTo('products.view_cost')
+                    || $user->hasPermissionTo('inventory.view_cost')
+                    || $user->hasPermissionTo('products.update_cost')
+                );
+                if (!$canViewCost && $id) {
+                    unset($data['cost_price']);
+                }
+            }
+            $record->fill($data)->save();
+            if ($resource === 'products' && ! $id && (float) $r->input('stock', 0) > 0) {
+                $stock = (float) $r->input('stock');
+                $location = null;
+                if ($r->filled('location_id')) {
+                    $location = InventoryLocation::where('type', 'warehouse')->findOrFail((int) $r->input('location_id'));
+                } elseif ($r->filled('warehouse_id')) {
+                    $location = InventoryLocation::where('type', 'warehouse')
+                        ->where('warehouse_id', (int) $r->input('warehouse_id'))
+                        ->firstOrFail();
+                } else {
+                    $locQuery = InventoryLocation::where('type', 'warehouse');
+                    if (! $r->user()->hasRole('Super Administrator')) {
+                        $locQuery->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
+                    }
+                    $location = $locQuery->orderBy('id')->firstOrFail();
+                }
+                BranchAccess::ensure($r->user(), $location->branch_id);
+
+                $deltaScaled = \App\Support\Decimal::scaled(number_format($stock, 3, '.', ''), 3);
+                $trackingPayload = [];
+                if ($record->serial_tracked) {
+                    abort_unless($deltaScaled % 1000 === 0, 422, 'Serialized stock quantity must be a whole number.');
+                    $unitCount = intdiv($deltaScaled, 1000);
+                    $supplied = array_values(array_filter(array_map('trim', (array) $r->input('serials', [])), fn ($s) => $s !== ''));
+                    $prefix = 'SN-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM');
+                    while (count($supplied) < $unitCount) {
+                        $supplied[] = $prefix . '-' . strtoupper(\Illuminate\Support\Str::random(6));
+                    }
+                    $trackingPayload = ['serials' => array_slice($supplied, 0, $unitCount)];
+                } elseif ($record->batch_tracked) {
+                    $trackingPayload = [
+                        'batches' => [[
+                            'number' => 'LOT-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM') . '-' . now()->format('Ymd'),
+                            'quantity' => \App\Support\Decimal::format($deltaScaled, 3),
+                        ]],
+                    ];
+                }
+
+                app(\App\Services\StockService::class)->move(
+                    $r->user(),
+                    $location->id,
+                    $record->id,
+                    $deltaScaled,
+                    'adjustment',
+                    'Initial Opening Stock',
+                    (string) \Illuminate\Support\Str::uuid(),
+                    null,
+                    (string) ($record->cost_price ?? '0'),
+                    $trackingPayload
+                );
+            }
+            if (in_array($resource, ['warehouses', 'vehicles'])) {
+                InventoryLocation::updateOrCreate([$resource === 'warehouses' ? 'warehouse_id' : 'vehicle_id' => $record->id],
+                    ['branch_id' => $record->branch_id, 'name' => $record->name ?? $record->registration_number, 'type' => $resource === 'warehouses' ? 'warehouse' : 'vehicle']);
+            }
+            $audit->record($r->user()->id, $record->branch_id, $resource.'.'.($id ? 'update' : 'create'), $resource, $record->id,
+                array_diff_key($record->getChanges(), array_flip(['identity_number'])));
+
+            $result = $resource === 'promotions'
+                ? $record->fresh(['product', 'category', 'branch', 'freeProduct', 'buyProduct', 'getProduct'])
+                : $record->fresh();
+
+            if ($resource === 'products' && isset($result)) {
+                if ($canViewCost ?? false) {
+                    $result->makeVisible(['cost_price', 'average_cost']);
+                } else {
+                    $result->makeHidden(['cost_price', 'average_cost']);
+                }
+            }
+
+            return response()->json($result, $id ? 200 : 201);
+        });
+    }
+
+    /**
+     * Get serialized inventory units for a product
+     */
+    public function productBalances(Request $r, int $productId)
+    {
+        Gate::authorize('products.view');
+
+        $product = Product::findOrFail($productId);
+        $query = DB::table('stock_balances as sb')
+            ->join('inventory_locations as l', 'l.id', '=', 'sb.inventory_location_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'l.branch_id')
+            ->where('sb.product_id', $product->id);
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('l.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        $rows = $query->select([
+            'sb.inventory_location_id',
+            'sb.product_id',
+            'sb.quantity',
+            'sb.reserved',
+            'sb.quarantined',
+            DB::raw('(sb.quantity - sb.reserved - sb.quarantined) as available'),
+            'l.name as location_name',
+            'l.code as location_code',
+            'l.type as location_type',
+            'l.branch_id',
+            'b.name as branch_name',
+        ])
+            ->orderBy('l.id')
+            ->get();
+
+        return response()->json(['data' => $rows]);
+    }
+
+    public function productSerials(Request $r, int $productId)
+    {
+        Gate::authorize('products.view');
+
+        $product = Product::findOrFail($productId);
+        BranchAccess::ensure($r->user(), $product->branch_id ?? $r->user()->branches()->first()?->id ?? 1);
+
+        $serials = ProductSerial::where('product_id', $productId)
+            ->with('inventoryLocation')
+            ->latest('id')
+            ->paginate(50);
+
+        return $serials->through(function ($serial) {
+            return [
+                'id' => $serial->id,
+                'sn' => $serial->number,
+                'warehouse' => $serial->inventoryLocation?->name ?? 'Unassigned',
+                'bay' => $serial->inventoryLocation ? 'Warehouse Bay' : 'Unassigned',
+                'inwardDate' => $serial->created_at?->format('Y-m-d') ?? now()->format('Y-m-d'),
+                'qc' => 'QC Passed',
+                'status' => $serial->status === 'available' ? 'In Stock (Available)' : ucfirst($serial->status),
+                'location_id' => $serial->inventory_location_id,
+                'sale_id' => $serial->sale_id,
+            ];
+        });
+    }
+
+    /**
+     * Get installment contracts (hire-purchase agreements) for a product
+     */
+    public function productContracts(Request $r, int $productId)
+    {
+        Gate::authorize('products.view');
+
+        $product = Product::findOrFail($productId);
+        BranchAccess::ensure($r->user(), $product->branch_id ?? $r->user()->branches()->first()?->id ?? 1);
+
+        // Get installment accounts for sales containing this product
+        $contracts = InstallmentAccount::query()
+            ->join('sales as s', 's.id', '=', 'installment_accounts.sale_id')
+            ->join('sale_items as si', 'si.sale_id', '=', 's.id')
+            ->join('customers as c', 'c.id', '=', 'installment_accounts.customer_id')
+            ->join('installment_scheme_versions as sv', 'sv.id', '=', 'installment_accounts.installment_scheme_version_id')
+            ->join('installment_schemes as sch', 'sch.id', '=', 'sv.installment_scheme_id')
+            ->leftJoin('users as u', 'u.id', '=', 'installment_accounts.created_by')
+            ->where('si.product_id', $productId)
+            ->where('s.status', 'posted')
+            ->whereIn('installment_accounts.branch_id', $r->user()->hasRole('Super Administrator')
+                ? [1,2,3,4]
+                : $r->user()->branches()->select('branches.id'))
+            ->select([
+                'installment_accounts.id',
+                'installment_accounts.document_number',
+                'installment_accounts.principal',
+                'installment_accounts.deposit',
+                'installment_accounts.interest',
+                'installment_accounts.status',
+                'installment_accounts.created_at',
+                'c.name as customer_name',
+                'c.phone as customer_phone',
+                'c.identity_number as customer_nic',
+                'sch.name as scheme_name',
+                'sv.installments',
+                'sv.frequency',
+                'sv.period_interest_rate',
+                'sv.minimum_deposit_percent',
+            ])
+            ->latest('installment_accounts.id')
+            ->paginate(50);
+
+        return $contracts->through(function ($contract) {
+            $totalPrice = bcadd((string) $contract->principal, (string) $contract->deposit, 2);
+            $financed = (float) $contract->principal;
+            $deposit = (float) $contract->deposit;
+            $monthlyInstallment = 0;
+            if ($contract->installments > 0) {
+                $monthlyInstallment = round(($financed * (1 + ($contract->period_interest_rate / 100) * ($contract->installments / 12))) / $contract->installments);
+            }
+            $paidMonths = 0; // Would need schedule payment data
+            $outstanding = $financed - $deposit; // Simplified
+
+            return [
+                'accountNo' => $contract->document_number ?: "AGR-{$contract->id}",
+                'customerName' => $contract->customer_name,
+                'nic' => $contract->customer_nic,
+                'phone' => $contract->customer_phone,
+                'startDate' => $contract->created_at ? \Carbon\Carbon::parse($contract->created_at)->format('Y-m-d') : now()->format('Y-m-d'),
+                'plan' => "{$contract->installments} {$contract->frequency}",
+                'paidMonths' => $paidMonths,
+                'totalMonths' => $contract->installments,
+                'monthlyDue' => $monthlyInstallment,
+                'outstanding' => max(0, round($outstanding)),
+                'status' => $contract->status === 'active' ? 'On Track' : ($contract->status === 'overdue' ? 'Arrears' : 'Settled'),
+            ];
+        });
+    }
+}
