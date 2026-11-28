@@ -61,12 +61,7 @@ class NotificationController extends Controller
                 'token_rotated' => !empty($data['api_token']),
             ]);
 
-            return response()->json([
-                'message' => 'SMS gateway configuration saved successfully.',
-                'enabled' => (bool) $setting->enabled,
-                'sender_id' => $credentials['sender_id'],
-                'has_api_token' => !empty($credentials['api_token']),
-            ]);
+            return response()->noContent();
         });
     }
 
@@ -105,15 +100,17 @@ class NotificationController extends Controller
         $isMock = str_starts_with($credentials['api_token'], 'mock_') || $credentials['api_token'] === 'test_token';
 
         $customerId = DB::table('customers')->where('phone', 'like', '%' . substr($phone, -9))->value('id')
-            ?? DB::table('customers')->value('id')
-            ?? 1;
+            ?? DB::table('customers')->value('id');
+        if (! $customerId) {
+            abort(422, 'No customer record found to attach the SMS outbox log.');
+        }
 
         $outboxId = DB::table('sms_outbox')->insertGetId([
             'event_key' => 'test_send_' . uniqid(),
             'branch_id' => $r->user()->branches()->first()?->id ?? 1,
             'customer_id' => $customerId,
             'template' => 'test',
-            'payload' => json_encode(['phone' => $phone, 'test' => true, 'sender' => $r->user()->name], JSON_THROW_ON_ERROR),
+            'payload' => json_encode(['phone' => $phone, 'message' => $message, 'test' => true, 'sender' => $r->user()->name], JSON_THROW_ON_ERROR),
             'status' => 'pending',
             'created_at' => now(),
             'updated_at' => now(),
@@ -296,5 +293,36 @@ class NotificationController extends Controller
         }
 
         return $query->paginate(25);
+    }
+
+    public function resendLog(Request $r, int $id)
+    {
+        Gate::authorize('sms.configure');
+        $row = DB::table('sms_outbox')->where('id', $id)->first();
+        abort_unless($row, 404, 'SMS log entry not found.');
+
+        $payload = is_string($row->payload) ? json_decode($row->payload, true) : (array) $row->payload;
+        $phone = $payload['phone'] ?? DB::table('customers')->where('id', $row->customer_id)->value('phone');
+        abort_if(empty($phone), 422, 'No phone number found for this SMS log entry.');
+        $message = $payload['message'] ?? $payload['body'] ?? ('Installment365 Notification (' . $row->template . ')');
+
+        $resendRequest = Request::create('/api/v1/sms/test-send', 'POST', [
+            'phone' => (string) $phone,
+            'message' => (string) $message,
+        ]);
+        $resendRequest->setUserResolver(fn () => $r->user());
+
+        return $this->testSend($resendRequest);
+    }
+
+    public function destroyLog(Request $r, int $id)
+    {
+        Gate::authorize('sms.configure');
+        $row = DB::table('sms_outbox')->where('id', $id)->first();
+        abort_unless($row, 404, 'SMS log entry not found.');
+        DB::table('sms_outbox')->where('id', $id)->delete();
+        app(AuditService::class)->record($r->user()->id, $row->branch_id, 'sms.log_delete', 'sms_outbox', $id);
+
+        return response()->json(['message' => 'SMS log deleted successfully.']);
     }
 }
