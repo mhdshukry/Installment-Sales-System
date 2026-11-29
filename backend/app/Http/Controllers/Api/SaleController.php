@@ -18,10 +18,14 @@ class SaleController extends Controller
 
         $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
 
-        return BranchAccess::query(Sale::query(), $r->user())
-            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user'])
-            ->latest('id')
-            ->paginate($perPage);
+        $query = BranchAccess::query(Sale::query(), $r->user())
+            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user']);
+
+        if ($r->filled('trip_id')) {
+            $query->where('trip_id', $r->integer('trip_id'));
+        }
+
+        return $query->latest('id')->paginate($perPage);
     }
 
     public function show(Request $r, int $id)
