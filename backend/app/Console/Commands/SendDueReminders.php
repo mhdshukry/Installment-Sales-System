@@ -32,10 +32,20 @@ class SendDueReminders extends Command
      */
     public function handle(SmsOutboxService $smsService): int
     {
+        $defaults = \App\Http\Controllers\Api\SystemSettingsController::getDefaults();
+        $storedSettings = DB::table('system_settings')->pluck('value', 'key')->all();
+        $settings = array_merge($defaults, $storedSettings);
+
+        $graceDays = max(1, (int) ($settings['grace_period_days'] ?? 7));
+        $escalateDays = max($graceDays * 2, 14);
+        $smsOnArrears = ($settings['sms_on_arrears'] ?? '1') === '1';
+        $supportPhone = (string) ($settings['support_phone'] ?? 'Hotline');
+        $overdueTemplate = DB::table('sms_templates')->where('code', 'overdue')->where('active', 1)->value('body');
+
         $today = Carbon::today()->toDateString();
         $in3Days = Carbon::today()->addDays(3)->toDateString();
-        $overdue7Days = Carbon::today()->subDays(7)->toDateString();
-        $overdue14Days = Carbon::today()->subDays(14)->toDateString();
+        $overdueGrace = Carbon::today()->subDays($graceDays)->toDateString();
+        $overdueEscalation = Carbon::today()->subDays($escalateDays)->toDateString();
 
         $isDryRun = (bool) $this->option('dry-run');
         $branchFilter = $this->option('branch');
@@ -69,17 +79,17 @@ class SendDueReminders extends Command
             ->select('s.*', 'c.name as customer_name', 'c.phone as customer_phone', 'a.document_number as agreement_no')
             ->get();
 
-        // 3. Arrears: 7 Days Overdue
-        $overdue7 = (clone $baseQuery)
-            ->whereDate('s.due_date', '=', $overdue7Days)
+        // 3. Arrears after configured Grace Period Days
+        $overdue7 = $smsOnArrears ? (clone $baseQuery)
+            ->whereDate('s.due_date', '=', $overdueGrace)
             ->select('s.*', 'c.name as customer_name', 'c.phone as customer_phone', 'a.document_number as agreement_no')
-            ->get();
+            ->get() : collect();
 
-        // 4. Critical Arrears: 14 Days Overdue (Guarantor Alert)
-        $overdue14 = (clone $baseQuery)
-            ->whereDate('s.due_date', '=', $overdue14Days)
+        // 4. Critical Arrears Escalation (Guarantor Alert)
+        $overdue14 = $smsOnArrears ? (clone $baseQuery)
+            ->whereDate('s.due_date', '=', $overdueEscalation)
             ->select('s.*', 'c.name as customer_name', 'c.phone as customer_phone', 'a.document_number as agreement_no')
-            ->get();
+            ->get() : collect();
 
         $enqueuedUpcoming = 0;
         $enqueuedDueToday = 0;
@@ -128,44 +138,56 @@ class SendDueReminders extends Command
             $enqueuedDueToday++;
         }
 
-        // Process Tier 3: 7-Day Overdue Arrears Notice
+        // Process Tier 3: Overdue Arrears Notice using saved 'overdue' template if available
         foreach ($overdue7 as $row) {
-            $eventKey = "sms-overdue7-sched-{$row->schedule_id}-{$today}";
+            $eventKey = "sms-overdue-grace-sched-{$row->schedule_id}-{$today}";
             if (!$isDryRun) {
+                $renderedMessage = $overdueTemplate
+                    ? strtr($overdueTemplate, [
+                        '{{name}}' => (string) $row->customer_name,
+                        '{{amount}}' => number_format((float) $row->outstanding, 2),
+                        '{{account}}' => (string) $row->agreement_no,
+                        '{{support_phone}}' => $supportPhone,
+                    ])
+                    : null;
                 $smsService->enqueue(
                     $eventKey,
                     (int) $row->branch_id,
                     (int) $row->customer_id,
-                    'installment_overdue_notice',
-                    [
+                    'overdue',
+                    array_filter([
+                        'phone' => $row->customer_phone,
                         'customer_name' => $row->customer_name,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
-                        'overdue_days' => 7,
+                        'overdue_days' => $graceDays,
                         'amount_due' => (float) $row->outstanding,
                         'due_date' => $row->due_date,
-                    ]
+                        'message' => $renderedMessage,
+                    ], fn ($v) => $v !== null)
                 );
             }
             $enqueuedOverdue7++;
         }
 
-        // Process Tier 4: 14-Day Critical Overdue (Also Alert Registered Guarantors)
+        // Process Tier 4: Critical Escalation (Guarantor Alert)
         foreach ($overdue14 as $row) {
-            $eventKey = "sms-overdue14-sched-{$row->schedule_id}-{$today}";
+            $eventKey = "sms-overdue-esc-sched-{$row->schedule_id}-{$today}";
             if (!$isDryRun) {
                 $smsService->enqueue(
                     $eventKey,
                     (int) $row->branch_id,
                     (int) $row->customer_id,
-                    'installment_overdue_guarantor_alert',
+                    'overdue',
                     [
+                        'phone' => $row->customer_phone,
                         'customer_name' => $row->customer_name,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
-                        'overdue_days' => 14,
+                        'overdue_days' => $escalateDays,
                         'amount_due' => (float) $row->outstanding,
                         'due_date' => $row->due_date,
+                        'escalated_guarantor_alert' => true,
                     ]
                 );
             }
