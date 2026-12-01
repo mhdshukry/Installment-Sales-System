@@ -53,7 +53,9 @@ class OperationsController extends Controller
         }
 
         if ($r->filled('branch_id')) {
-            $query->where('e.branch_id', $r->input('branch_id'));
+            $bId = (int) $r->input('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('e.branch_id', $bId);
         }
 
         if ($r->filled('search')) {
@@ -406,6 +408,11 @@ class OperationsController extends Controller
 
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('a.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('a.branch_id', $bId);
         }
 
         return $query;
