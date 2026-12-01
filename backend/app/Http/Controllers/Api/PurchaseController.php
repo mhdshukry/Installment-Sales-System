@@ -21,6 +21,11 @@ class PurchaseController extends Controller
             ->with(['supplier:id,name,code', 'warehouse:id,name,code', 'creator:id,name', 'approver:id,name'])
             ->withCount(['items', 'receipts']);
 
+        if ($r->filled('branch_id')) {
+            $bId = (int) $r->query('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
         if ($r->filled('supplier_id')) {
             $query->where('supplier_id', (int) $r->query('supplier_id'));
         }
