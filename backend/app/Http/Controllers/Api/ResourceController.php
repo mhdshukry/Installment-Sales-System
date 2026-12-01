@@ -29,11 +29,21 @@ class ResourceController extends Controller
         $query = $model::query();
         if ($scoped) {
             BranchAccess::query($query, $r->user());
+            if ($action === 'view' && $r->filled('branch_id')) {
+                $bId = $r->integer('branch_id');
+                BranchAccess::ensure($r->user(), $bId);
+                $query->where('branch_id', $bId);
+            }
         }
         if ($resource === 'branches') {
             $query->with('company');
             if (! $r->user()->hasRole('Super Administrator')) {
                 $query->whereIn('id', $r->user()->branches()->select('branches.id'));
+            }
+            if ($action === 'view' && $r->filled('branch_id')) {
+                $bId = $r->integer('branch_id');
+                BranchAccess::ensure($r->user(), $bId);
+                $query->where('id', $bId);
             }
         }
         if ($resource === 'products') {
@@ -98,9 +108,10 @@ class ResourceController extends Controller
             $records->getCollection()->each->makeVisible(['identity_number', 'guarantor_nic']);
         }
         if ($resource === 'products') {
+            $this->applyScopedProductMetrics($r, $records->getCollection());
             $user = $r->user();
             $canViewCost = $user && (
-                $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                $user->hasRole('Super Administrator')
                 || $user->hasPermissionTo('products.view_cost')
                 || $user->hasPermissionTo('inventory.view_cost')
             );
@@ -121,9 +132,10 @@ class ResourceController extends Controller
             $record->makeVisible(['identity_number', 'guarantor_nic']);
         }
         if ($resource === 'products') {
+            $this->applyScopedProductMetrics($r, [$record]);
             $user = $r->user();
             $canViewCost = $user && (
-                $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                $user->hasRole('Super Administrator')
                 || $user->hasPermissionTo('products.view_cost')
                 || $user->hasPermissionTo('inventory.view_cost')
             );
@@ -135,6 +147,51 @@ class ResourceController extends Controller
         }
 
         return $record;
+    }
+
+    private function applyScopedProductMetrics(Request $r, iterable $products): void
+    {
+        $items = collect($products)->filter()->values();
+        if ($items->isEmpty()) {
+            return;
+        }
+
+        $user = $r->user();
+        $branchIds = null;
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            if ($user) {
+                BranchAccess::ensure($user, $bId);
+            }
+            $branchIds = [$bId];
+        } elseif ($user && ! $user->hasRole('Super Administrator')) {
+            $branchIds = $user->branches()->pluck('branches.id')->map(fn ($id) => (int) $id)->all();
+        }
+
+        $productIds = $items->pluck('id')->all();
+        $stats = DB::table('stock_balances as sb')
+            ->join('inventory_locations as l', 'l.id', '=', 'sb.inventory_location_id')
+            ->whereIn('sb.product_id', $productIds)
+            ->when($branchIds !== null, fn ($q) => $q->whereIn('l.branch_id', $branchIds ?: [-1]))
+            ->groupBy('sb.product_id')
+            ->select([
+                'sb.product_id',
+                DB::raw('COALESCE(SUM(sb.quantity), 0) as total_qty'),
+                DB::raw('COALESCE(SUM(CASE WHEN sb.quantity > 0 THEN sb.quantity ELSE 0 END), 0) as pos_qty'),
+                DB::raw('COALESCE(SUM(CASE WHEN sb.quantity > 0 THEN sb.quantity * sb.average_cost ELSE 0 END), 0) as pos_val'),
+            ])
+            ->get()
+            ->keyBy('product_id');
+
+        foreach ($items as $product) {
+            $row = $stats->get($product->id);
+            $product->scopedStock = $row ? (float) $row->total_qty : 0.0;
+            if ($row && (float) $row->pos_qty > 0) {
+                $product->scopedAverageCost = number_format((float) $row->pos_val / (float) $row->pos_qty, 2, '.', '');
+            } else {
+                $product->scopedAverageCost = number_format((float) ($product->cost_price ?? 0), 2, '.', '');
+            }
+        }
     }
 
     public function store(ResourceRequest $r, string $resource, AuditService $audit)
@@ -198,7 +255,7 @@ class ResourceController extends Controller
             if ($resource === 'products') {
                 $user = $r->user();
                 $canViewCost = $user && (
-                    $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                    $user->hasRole('Super Administrator')
                     || $user->hasPermissionTo('products.view_cost')
                     || $user->hasPermissionTo('inventory.view_cost')
                     || $user->hasPermissionTo('products.update_cost')
@@ -300,7 +357,11 @@ class ResourceController extends Controller
             ->leftJoin('branches as b', 'b.id', '=', 'l.branch_id')
             ->where('sb.product_id', $product->id);
 
-        if (! $r->user()->hasRole('Super Administrator')) {
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('l.branch_id', $bId);
+        } elseif (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('l.branch_id', $r->user()->branches()->select('branches.id'));
         }
 
@@ -328,10 +389,18 @@ class ResourceController extends Controller
         Gate::authorize('products.view');
 
         $product = Product::findOrFail($productId);
-        BranchAccess::ensure($r->user(), $product->branch_id ?? $r->user()->branches()->first()?->id ?? 1);
+        $serialQuery = ProductSerial::where('product_id', $product->id)
+            ->with('location');
 
-        $serials = ProductSerial::where('product_id', $productId)
-            ->with('inventoryLocation')
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $serialQuery->whereHas('location', fn ($q) => $q->where('branch_id', $bId));
+        } elseif (! $r->user()->hasRole('Super Administrator')) {
+            $serialQuery->whereHas('location', fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')));
+        }
+
+        $serials = $serialQuery
             ->latest('id')
             ->paginate(50);
 
@@ -339,8 +408,8 @@ class ResourceController extends Controller
             return [
                 'id' => $serial->id,
                 'sn' => $serial->number,
-                'warehouse' => $serial->inventoryLocation?->name ?? 'Unassigned',
-                'bay' => $serial->inventoryLocation ? 'Warehouse Bay' : 'Unassigned',
+                'warehouse' => $serial->location?->name ?? 'Unassigned',
+                'bay' => $serial->location ? 'Warehouse Bay' : 'Unassigned',
                 'inwardDate' => $serial->created_at?->format('Y-m-d') ?? now()->format('Y-m-d'),
                 'qc' => 'QC Passed',
                 'status' => $serial->status === 'available' ? 'In Stock (Available)' : ucfirst($serial->status),
@@ -358,21 +427,27 @@ class ResourceController extends Controller
         Gate::authorize('products.view');
 
         $product = Product::findOrFail($productId);
-        BranchAccess::ensure($r->user(), $product->branch_id ?? $r->user()->branches()->first()?->id ?? 1);
 
         // Get installment accounts for sales containing this product
-        $contracts = InstallmentAccount::query()
+        $contractsQuery = InstallmentAccount::query()
             ->join('sales as s', 's.id', '=', 'installment_accounts.sale_id')
             ->join('sale_items as si', 'si.sale_id', '=', 's.id')
             ->join('customers as c', 'c.id', '=', 'installment_accounts.customer_id')
             ->join('installment_scheme_versions as sv', 'sv.id', '=', 'installment_accounts.installment_scheme_version_id')
             ->join('installment_schemes as sch', 'sch.id', '=', 'sv.installment_scheme_id')
-            ->leftJoin('users as u', 'u.id', '=', 'installment_accounts.created_by')
-            ->where('si.product_id', $productId)
-            ->where('s.status', 'posted')
-            ->whereIn('installment_accounts.branch_id', $r->user()->hasRole('Super Administrator')
-                ? [1,2,3,4]
-                : $r->user()->branches()->select('branches.id'))
+            ->leftJoin('users as u', 'u.id', '=', 's.created_by')
+            ->where('si.product_id', $product->id)
+            ->where('s.status', 'posted');
+
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $contractsQuery->where('installment_accounts.branch_id', $bId);
+        } elseif (! $r->user()->hasRole('Super Administrator')) {
+            $contractsQuery->whereIn('installment_accounts.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        $contracts = $contractsQuery
             ->select([
                 'installment_accounts.id',
                 'installment_accounts.document_number',
