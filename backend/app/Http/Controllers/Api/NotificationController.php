@@ -133,7 +133,6 @@ class NotificationController extends Controller
         $message = trim((string) $options['message']);
         $template = (string) ($options['template'] ?? 'manual');
         $isTest = (bool) ($options['is_test'] ?? false);
-        $isMock = str_starts_with($credentials['api_token'], 'mock_') || $credentials['api_token'] === 'test_token';
 
         if (! empty($options['branch_id'])) {
             $branchId = (int) $options['branch_id'];
@@ -183,27 +182,6 @@ class NotificationController extends Controller
                 'status' => 'pending',
                 'created_at' => now(),
                 'updated_at' => now(),
-            ]);
-        }
-
-        if ($isMock) {
-            $mockUid = 'MOCK-SMS-' . date('YmdHis') . '-' . rand(1000, 9999);
-            DB::table('sms_outbox')->where('id', $outboxId)->update([
-                'status' => 'sent',
-                'provider_id' => $mockUid,
-                'sent_at' => now(),
-                'updated_at' => now(),
-            ]);
-
-            return response()->json([
-                'id' => $outboxId,
-                'status' => 'success',
-                'message' => $isTest
-                    ? 'Simulated test SMS successfully dispatched.'
-                    : 'Simulated SMS notification dispatched and logged.',
-                'recipient' => $phone,
-                'provider_id' => $mockUid,
-                'is_mock' => true,
             ]);
         }
 
@@ -281,21 +259,28 @@ class NotificationController extends Controller
 
     private function ensureDefaultTemplates(): void
     {
+        $companyName = trim((string) (
+            DB::table('system_settings')->where('key', 'trade_name')->value('value')
+            ?: DB::table('system_settings')->where('key', 'company_display_name')->value('value')
+            ?: DB::table('companies')->value('name')
+            ?: 'Our Showroom'
+        ));
+
         $defaults = [
             'sale' => [
-                'body' => 'Dear {{name}}, thank you for your purchase of {{item}} (Total: {{total}}). Agreement: {{account}}. Support: {{support_phone}}. T.G. Electronics',
+                'body' => "Dear {{name}}, thank you for your purchase of {{item}} (Total: {{total}}). Agreement: {{account}}. Support: {{support_phone}}. {$companyName}",
                 'active' => 1,
             ],
             'collection' => [
-                'body' => 'Dear {{name}}, payment of {{amount}} received for Agreement {{account}}. Remaining balance: {{balance}}. Receipt: {{receipt_no}}. T.G. Electronics',
+                'body' => "Dear {{name}}, payment of {{amount}} received for Agreement {{account}}. Remaining balance: {{balance}}. Receipt: {{receipt_no}}. {$companyName}",
                 'active' => 1,
             ],
             'settlement' => [
-                'body' => 'Congratulations {{name}}! Agreement {{account}} is fully settled. Thank you for choosing T.G. Electronics. Call {{support_phone}} for your clearance certificate.',
+                'body' => "Congratulations {{name}}! Agreement {{account}} is fully settled. Thank you for choosing {$companyName}. Call {{support_phone}} for your clearance certificate.",
                 'active' => 1,
             ],
             'reversal' => [
-                'body' => 'Notice: Payment receipt {{receipt_no}} for Agreement {{account}} of amount {{amount}} has been reversed. Current balance: {{balance}}. T.G. Electronics',
+                'body' => "Notice: Payment receipt {{receipt_no}} for Agreement {{account}} of amount {{amount}} has been reversed. Current balance: {{balance}}. {$companyName}",
                 'active' => 1,
             ],
             'overdue' => [
@@ -303,7 +288,7 @@ class NotificationController extends Controller
                 'active' => 1,
             ],
             'birthday' => [
-                'body' => 'Happy Birthday, {{name}}! Wishing you joy & prosperity. Visit any T.G. Electronics showroom this week to claim your exclusive loyalty discount!',
+                'body' => "Happy Birthday, {{name}}! Wishing you joy & prosperity. Visit {$companyName} this week to claim your exclusive loyalty discount!",
                 'active' => 1,
             ],
         ];
