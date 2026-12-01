@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\IntegrationSetting;
 use App\Services\AuditService;
+use App\Support\BranchAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -71,9 +72,55 @@ class NotificationController extends Controller
 
         $data = $r->validate([
             'phone' => 'required|string|min:9|max:20',
-            'message' => 'required|string|max:480',
+            'message' => 'required|string|max:640',
         ]);
 
+        return $this->dispatchOutboxMessage($r, [
+            'phone' => $data['phone'],
+            'message' => $data['message'],
+            'template' => 'test',
+            'is_test' => true,
+        ]);
+    }
+
+    public function sendCustomSms(Request $r)
+    {
+        Gate::authorize('sms.configure');
+
+        $data = $r->validate([
+            'phone' => 'required|string|min:9|max:20',
+            'message' => 'required|string|max:640',
+            'template' => 'nullable|string|max:60',
+            'customer_id' => 'nullable|integer|exists:customers,id',
+            'branch_id' => 'nullable|integer|exists:branches,id',
+        ]);
+
+        return $this->dispatchOutboxMessage($r, [
+            'phone' => $data['phone'],
+            'message' => $data['message'],
+            'template' => !empty($data['template']) ? trim((string) $data['template']) : 'manual',
+            'customer_id' => $data['customer_id'] ?? null,
+            'branch_id' => $data['branch_id'] ?? null,
+            'is_test' => false,
+        ]);
+    }
+
+    private function normalizeSlPhone(string $rawPhone): string
+    {
+        $phone = preg_replace('/\D/', '', $rawPhone);
+        if (preg_match('/^0\d{9}$/', $phone)) {
+            $phone = '94' . substr($phone, 1);
+        }
+
+        if (! preg_match('/^94\d{9}$/', $phone)) {
+            abort(422, 'Invalid Sri Lankan mobile number format. Please provide format 07XXXXXXXX or 947XXXXXXXX.');
+        }
+
+        return $phone;
+    }
+
+    private function dispatchOutboxMessage(Request $r, array $options, ?int $existingOutboxId = null)
+    {
         $setting = IntegrationSetting::where('provider', 'textlk')->first();
         $credentials = $setting?->credentials ?? [];
 
@@ -81,40 +128,63 @@ class NotificationController extends Controller
             abort(422, 'SMS gateway credentials (API Token & Sender ID) are not configured. Please save credentials first.');
         }
 
-        // Clean & normalize phone to 94XXXXXXXXX
-        $phone = preg_replace('/\D/', '', (string) $data['phone']);
-        if (preg_match('/^0\d{9}$/', $phone)) {
-            $phone = '94' . substr($phone, 1);
-        } elseif (preg_match('/^\+94\d{9}$/', (string) $data['phone'])) {
-            $phone = substr(preg_replace('/\D/', '', (string) $data['phone']), 0);
-        }
-
-        if (! preg_match('/^94\d{9}$/', $phone)) {
-            abort(422, 'Invalid Sri Lankan mobile number format. Please provide format 07XXXXXXXX or 947XXXXXXXX.');
-        }
-
+        $phone = $this->normalizeSlPhone((string) $options['phone']);
         $gatewayUrl = $credentials['gateway_url'] ?? 'https://app.text.lk/api/v3/sms/send';
-        $message = trim($data['message']);
-
-        // Check if API token is mock or real
+        $message = trim((string) $options['message']);
+        $template = (string) ($options['template'] ?? 'manual');
+        $isTest = (bool) ($options['is_test'] ?? false);
         $isMock = str_starts_with($credentials['api_token'], 'mock_') || $credentials['api_token'] === 'test_token';
 
-        $customerId = DB::table('customers')->where('phone', 'like', '%' . substr($phone, -9))->value('id')
-            ?? DB::table('customers')->value('id');
+        if (! empty($options['branch_id'])) {
+            $branchId = (int) $options['branch_id'];
+            BranchAccess::ensure($r->user(), $branchId);
+        } else {
+            $branchId = $r->user()->branches()->first()?->id ?? 1;
+        }
+
+        $customerId = ! empty($options['customer_id'])
+            ? (int) $options['customer_id']
+            : (DB::table('customers')->where('phone', 'like', '%' . substr($phone, -9))->value('id')
+                ?? DB::table('customers')->value('id'));
+
         if (! $customerId) {
             abort(422, 'No customer record found to attach the SMS outbox log.');
         }
 
-        $outboxId = DB::table('sms_outbox')->insertGetId([
-            'event_key' => 'test_send_' . uniqid(),
-            'branch_id' => $r->user()->branches()->first()?->id ?? 1,
-            'customer_id' => $customerId,
-            'template' => 'test',
-            'payload' => json_encode(['phone' => $phone, 'message' => $message, 'test' => true, 'sender' => $r->user()->name], JSON_THROW_ON_ERROR),
-            'status' => 'pending',
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        $customerName = DB::table('customers')->where('id', $customerId)->value('name');
+        $payloadJson = json_encode([
+            'phone' => $phone,
+            'message' => $message,
+            'template' => $template,
+            'customer_name' => $customerName,
+            'test' => $isTest,
+            'sender' => $r->user()->name,
+        ], JSON_THROW_ON_ERROR);
+
+        if ($existingOutboxId) {
+            $outboxId = $existingOutboxId;
+            DB::table('sms_outbox')->where('id', $outboxId)->update([
+                'branch_id' => $branchId,
+                'customer_id' => $customerId,
+                'template' => $template,
+                'payload' => $payloadJson,
+                'status' => 'pending',
+                'error_code' => null,
+                'updated_at' => now(),
+            ]);
+        } else {
+            $prefix = $isTest ? 'test_send_' : 'manual_sms_';
+            $outboxId = DB::table('sms_outbox')->insertGetId([
+                'event_key' => $prefix . uniqid('', true),
+                'branch_id' => $branchId,
+                'customer_id' => $customerId,
+                'template' => $template,
+                'payload' => $payloadJson,
+                'status' => 'pending',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        }
 
         if ($isMock) {
             $mockUid = 'MOCK-SMS-' . date('YmdHis') . '-' . rand(1000, 9999);
@@ -126,8 +196,11 @@ class NotificationController extends Controller
             ]);
 
             return response()->json([
+                'id' => $outboxId,
                 'status' => 'success',
-                'message' => 'Simulated test SMS successfully dispatched.',
+                'message' => $isTest
+                    ? 'Simulated test SMS successfully dispatched.'
+                    : 'Simulated SMS notification dispatched and logged.',
                 'recipient' => $phone,
                 'provider_id' => $mockUid,
                 'is_mock' => true,
@@ -158,26 +231,30 @@ class NotificationController extends Controller
                 ]);
 
                 return response()->json([
+                    'id' => $outboxId,
                     'status' => 'success',
-                    'message' => 'Live test SMS successfully sent via Text.lk gateway.',
+                    'message' => $isTest
+                        ? 'Live test SMS successfully sent via Text.lk gateway.'
+                        : 'SMS notification sent successfully via Text.lk gateway.',
                     'recipient' => $phone,
                     'provider_id' => $providerId,
                     'response' => $body,
                 ]);
-            } else {
-                $err = $body['message'] ?? $body['error'] ?? 'Provider rejected transmission';
-                DB::table('sms_outbox')->where('id', $outboxId)->update([
-                    'status' => 'failed',
-                    'error_code' => is_string($err) ? substr($err, 0, 100) : 'provider_error',
-                    'updated_at' => now(),
-                ]);
-
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'SMS Gateway Error: ' . (is_string($err) ? $err : json_encode($err)),
-                    'raw_response' => $body,
-                ], 422);
             }
+
+            $err = $body['message'] ?? $body['error'] ?? 'Provider rejected transmission';
+            DB::table('sms_outbox')->where('id', $outboxId)->update([
+                'status' => 'failed',
+                'error_code' => is_string($err) ? substr($err, 0, 100) : 'provider_error',
+                'updated_at' => now(),
+            ]);
+
+            return response()->json([
+                'id' => $outboxId,
+                'status' => 'error',
+                'message' => 'SMS Gateway Error: ' . (is_string($err) ? $err : json_encode($err)),
+                'raw_response' => $body,
+            ], 422);
         } catch (\Throwable $e) {
             DB::table('sms_outbox')->where('id', $outboxId)->update([
                 'status' => 'failed',
@@ -186,6 +263,7 @@ class NotificationController extends Controller
             ]);
 
             return response()->json([
+                'id' => $outboxId,
                 'status' => 'error',
                 'message' => 'Failed to reach SMS gateway server: ' . $e->getMessage(),
             ], 500);
@@ -292,7 +370,100 @@ class NotificationController extends Controller
             $query->where('o.template', $r->template);
         }
 
-        return $query->paginate(25);
+        return $query->paginate((int) min(100, max(1, $r->integer('per_page', 25))));
+    }
+
+    public function showLog(Request $r, int $id)
+    {
+        Gate::authorize('sms.view');
+
+        $query = DB::table('sms_outbox as o')
+            ->leftJoin('customers as c', 'c.id', '=', 'o.customer_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'o.branch_id')
+            ->select(
+                'o.id',
+                'o.event_key',
+                'o.branch_id',
+                'o.customer_id',
+                'o.template',
+                'o.payload',
+                'o.status',
+                'o.attempts',
+                'o.provider_id',
+                'o.error_code',
+                'o.sent_at',
+                'o.created_at',
+                'c.name as customer_name',
+                'c.phone as customer_phone',
+                'b.name as branch_name'
+            )
+            ->where('o.id', $id);
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('o.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        $row = $query->first();
+        abort_unless($row, 404, 'SMS log entry not found.');
+
+        return response()->json($row);
+    }
+
+    public function updateLog(Request $r, int $id)
+    {
+        Gate::authorize('sms.configure');
+
+        $row = DB::table('sms_outbox')->where('id', $id)->first();
+        abort_unless($row, 404, 'SMS log entry not found.');
+        BranchAccess::ensure($r->user(), (int) $row->branch_id);
+        abort_if($row->status === 'sent', 422, 'Transmitted SMS logs are immutable. Send a revised SMS instead.');
+
+        $data = $r->validate([
+            'phone' => 'required|string|min:9|max:20',
+            'message' => 'required|string|max:640',
+            'template' => 'nullable|string|max:60',
+            'customer_id' => 'nullable|integer|exists:customers,id',
+            'branch_id' => 'nullable|integer|exists:branches,id',
+            'dispatch' => 'sometimes|boolean',
+        ]);
+
+        $template = ! empty($data['template']) ? trim((string) $data['template']) : $row->template;
+
+        if (! empty($data['dispatch'])) {
+            return $this->dispatchOutboxMessage($r, [
+                'phone' => $data['phone'],
+                'message' => $data['message'],
+                'template' => $template,
+                'customer_id' => $data['customer_id'] ?? $row->customer_id,
+                'branch_id' => $data['branch_id'] ?? $row->branch_id,
+                'is_test' => false,
+            ], $id);
+        }
+
+        $phone = $this->normalizeSlPhone((string) $data['phone']);
+        $branchId = ! empty($data['branch_id']) ? (int) $data['branch_id'] : (int) $row->branch_id;
+        BranchAccess::ensure($r->user(), $branchId);
+        $customerId = ! empty($data['customer_id']) ? (int) $data['customer_id'] : (int) $row->customer_id;
+
+        $existingPayload = is_string($row->payload) ? json_decode($row->payload, true) : (array) $row->payload;
+        $updatedPayload = array_merge($existingPayload ?: [], [
+            'phone' => $phone,
+            'message' => trim((string) $data['message']),
+            'template' => $template,
+            'updated_by' => $r->user()->name,
+        ]);
+
+        DB::table('sms_outbox')->where('id', $id)->update([
+            'branch_id' => $branchId,
+            'customer_id' => $customerId,
+            'template' => $template,
+            'payload' => json_encode($updatedPayload, JSON_THROW_ON_ERROR),
+            'updated_at' => now(),
+        ]);
+
+        app(AuditService::class)->record($r->user()->id, $branchId, 'sms.log_update', 'sms_outbox', $id);
+
+        return $this->showLog($r, $id);
     }
 
     public function resendLog(Request $r, int $id)
