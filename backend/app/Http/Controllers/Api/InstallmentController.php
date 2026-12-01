@@ -184,8 +184,16 @@ class InstallmentController extends Controller
     {
         Gate::authorize('installments.view');
 
-        $accounts = BranchAccess::query(InstallmentAccount::query(), $r->user())
-            ->with(['customer', 'schemeVersion.scheme', 'sale.items.product', 'schedules', 'branch'])
+        $accountsQuery = BranchAccess::query(InstallmentAccount::query(), $r->user())
+            ->with(['customer', 'schemeVersion.scheme', 'sale.items.product', 'schedules', 'branch']);
+
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $accountsQuery->where('branch_id', $bId);
+        }
+
+        $accounts = $accountsQuery
             ->latest('id')
             ->paginate(50);
 
@@ -596,6 +604,12 @@ class InstallmentController extends Controller
             $query->whereHas('account', fn ($q) => $q->whereIn('branch_id', $branchIds));
         }
 
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->whereHas('account', fn ($q) => $q->where('branch_id', $bId));
+        }
+
         if ($r->filled('account_ids')) {
             $ids = array_values(array_filter(array_map('intval', explode(',', (string) $r->query('account_ids'))), fn ($v) => $v > 0));
             if ($ids !== []) {
@@ -692,6 +706,12 @@ class InstallmentController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $branchIds = $r->user()->branches()->select('branches.id');
             $query->whereIn('acc.branch_id', $branchIds);
+        }
+
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('acc.branch_id', $bId);
         }
 
         $adjustments = $query->paginate(50);
@@ -887,7 +907,7 @@ class InstallmentController extends Controller
             } elseif ($row->type === 'settlement') {
                 $category = 'repayment';
                 $desc = 'Early Settlement Final Payment';
-            } elseif ($row->type === 'demo_rounding') {
+            } elseif ($row->type === 'rounding_adjustment') {
                 $category = 'adjustment';
                 $desc = 'Contract Schedule Rounding Alignment';
             }
