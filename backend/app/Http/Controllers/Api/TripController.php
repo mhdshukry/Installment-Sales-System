@@ -19,6 +19,11 @@ class TripController extends Controller
         Gate::authorize('trips.view');
         $query = BranchAccess::query(Trip::query(), $r->user())
             ->with(['vehicle', 'route', 'warehouse', 'staff', 'manifest.product']);
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
         if (! $r->user()->can('trips.manage')) {
             $query->whereHas('staff', fn ($q) => $q->where('users.id', $r->user()->id));
         }
@@ -94,6 +99,7 @@ class TripController extends Controller
     {
         Gate::authorize('trips.manage');
         $trip = Trip::findOrFail($id);
+        BranchAccess::ensure($r->user(), (int) $trip->branch_id);
         abort_unless(in_array($trip->status, ['draft', 'planned']), 422, 'Only draft or planned trips can be deleted.');
 
         DB::transaction(function () use ($trip) {
