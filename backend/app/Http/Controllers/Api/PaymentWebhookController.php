@@ -3,8 +3,10 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use App\Services\AuditService;
 use App\Services\InstallmentService;
+use App\Support\BranchAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -128,9 +130,8 @@ class PaymentWebhookController extends Controller
         }
 
         try {
-            // Find system user for actor attribution
-            $actor = DB::table('users')->where('email', 'admin@installment365.lk')->first()
-                ?? DB::table('users')->orderBy('id')->first();
+            // Find an active Eloquent User authorized to collect on this account's branch
+            $actor = $this->resolveWebhookActor((int) $account->branch_id);
 
             $collectionData = [
                 'amount' => number_format($amount, 2, '.', ''),
@@ -240,7 +241,7 @@ class PaymentWebhookController extends Controller
         }
 
         try {
-            $actor = DB::table('users')->orderBy('id')->first();
+            $actor = $this->resolveWebhookActor((int) $account->branch_id);
             $installmentService->collect($actor, $accountId, [
                 'amount' => number_format($amount, 2, '.', ''),
                 'method' => 'bank_transfer',
@@ -280,6 +281,16 @@ class PaymentWebhookController extends Controller
             ->leftJoin('installment_accounts as a', 'a.id', '=', 'w.installment_account_id')
             ->leftJoin('customers as c', 'c.id', '=', 'w.customer_id');
 
+        if (! $request->user()->hasRole('Super Administrator')) {
+            $query->whereIn('a.branch_id', $request->user()->branches()->select('branches.id'));
+        }
+
+        if ($request->filled('branch_id')) {
+            $branchId = $request->integer('branch_id');
+            BranchAccess::ensure($request->user(), $branchId);
+            $query->where('a.branch_id', $branchId);
+        }
+
         if ($request->filled('gateway')) {
             $query->where('w.gateway', $request->input('gateway'));
         }
@@ -295,5 +306,34 @@ class PaymentWebhookController extends Controller
         )->latest('w.id')->paginate($request->integer('per_page', 25));
 
         return response()->json($logs);
+    }
+
+    private function resolveWebhookActor(int $branchId): User
+    {
+        $branchUsers = User::query()
+            ->where('active', true)
+            ->whereHas('branches', fn ($q) => $q->where('branches.id', $branchId))
+            ->orderBy('id')
+            ->get();
+
+        foreach ($branchUsers as $candidate) {
+            if ($candidate->can('collections.create')) {
+                return $candidate;
+            }
+        }
+
+        $superAdmins = User::query()
+            ->where('active', true)
+            ->role('Super Administrator')
+            ->orderBy('id')
+            ->get();
+
+        foreach ($superAdmins as $admin) {
+            if ($admin->can('collections.create')) {
+                return $admin;
+            }
+        }
+
+        throw new \RuntimeException('No active authorized collector account found to process payment webhook.');
     }
 }
