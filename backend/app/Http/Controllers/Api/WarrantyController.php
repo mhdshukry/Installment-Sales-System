@@ -41,6 +41,11 @@ class WarrantyController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('s.branch_id', $r->user()->branches()->select('branches.id'));
         }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('s.branch_id', $bId);
+        }
 
         $records = $query->select(
             'w.id',
@@ -224,6 +229,11 @@ class WarrantyController extends Controller
 
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('s.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('s.branch_id', $bId);
         }
 
         return $query->select(
