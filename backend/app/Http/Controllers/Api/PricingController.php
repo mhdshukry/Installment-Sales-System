@@ -59,10 +59,12 @@ class PricingController extends Controller
             ]);
         }
 
-        // 2. Serial / IMEI sticker match
-        $serial = DB::table('product_serials')
-            ->where('number', $code)
-            ->first();
+        // 2. Serial / IMEI sticker match (scoped to active location or user's allocated branches)
+        $serialQuery = DB::table('product_serials as ps')
+            ->leftJoin('inventory_locations as loc', 'loc.id', '=', 'ps.inventory_location_id')
+            ->where('ps.number', $code)
+            ->select('ps.*', 'loc.branch_id as location_branch_id');
+        $serial = $serialQuery->first();
         if ($serial) {
             if ($serial->status !== 'available') {
                 return response()->json([
@@ -73,6 +75,14 @@ class PricingController extends Controller
                 return response()->json([
                     'message' => "Serial/IMEI {$code} belongs to a different inventory location.",
                 ], 422);
+            }
+            if (! $location && $r->user() && ! $r->user()->hasRole('Super Administrator')) {
+                $allowedBranchIds = $r->user()->branches()->pluck('branches.id')->map(fn ($id) => (int) $id)->all();
+                if (! $serial->location_branch_id || ! in_array((int) $serial->location_branch_id, $allowedBranchIds, true)) {
+                    return response()->json([
+                        'message' => "Serial/IMEI {$code} belongs to another branch.",
+                    ], 422);
+                }
             }
             $serialProduct = Product::with(['category', 'brand', 'variants.product'])->find($serial->product_id);
             if ($serialProduct) {
@@ -126,9 +136,18 @@ class PricingController extends Controller
             if ($matchesExtended) {
                 $matchedProduct = Product::with(['category', 'brand', 'variants.product'])->find($cand->matched_product_id);
                 if ($matchedProduct) {
-                    $qtyAtLocation = $location
-                        ? (float) ($cand->location_quantity ?? 0)
-                        : (float) DB::table('batch_balances')->where('product_batch_id', $cand->id)->sum('quantity');
+                    if ($location) {
+                        $qtyAtLocation = (float) ($cand->location_quantity ?? 0);
+                    } elseif ($r->user() && ! $r->user()->hasRole('Super Administrator')) {
+                        $allowedBranchIds = $r->user()->branches()->pluck('branches.id')->map(fn ($id) => (int) $id)->all();
+                        $qtyAtLocation = (float) DB::table('batch_balances as bb')
+                            ->join('inventory_locations as loc', 'loc.id', '=', 'bb.inventory_location_id')
+                            ->where('bb.product_batch_id', $cand->id)
+                            ->whereIn('loc.branch_id', $allowedBranchIds ?: [-1])
+                            ->sum('bb.quantity');
+                    } else {
+                        $qtyAtLocation = (float) DB::table('batch_balances')->where('product_batch_id', $cand->id)->sum('quantity');
+                    }
 
                     return response()->json([
                         'match_type' => 'batch',
