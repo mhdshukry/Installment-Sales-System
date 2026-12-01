@@ -30,11 +30,14 @@ class ResourceController extends Controller
         if ($scoped) {
             BranchAccess::query($query, $r->user());
         }
-        if ($resource === 'branches' && ! $r->user()->hasRole('Super Administrator')) {
-            $query->whereIn('id', $r->user()->branches()->select('branches.id'));
+        if ($resource === 'branches') {
+            $query->with('company');
+            if (! $r->user()->hasRole('Super Administrator')) {
+                $query->whereIn('id', $r->user()->branches()->select('branches.id'));
+            }
         }
         if ($resource === 'products') {
-            $query->with(['category', 'brand']);
+            $query->with(['category', 'brand', 'variantRecord.parent'])->withCount('variants');
         }
         if (in_array($resource, ['categories', 'brands'])) {
             $query->withCount('products');
@@ -44,6 +47,9 @@ class ResourceController extends Controller
         }
         if (in_array($resource, ['warehouses', 'suppliers'])) {
             $query->with('branch');
+        }
+        if ($resource === 'staff') {
+            $query->with(['branch', 'user']);
         }
         if ($resource === 'promotions') {
             $query->with(['product', 'category', 'branch', 'freeProduct', 'buyProduct', 'getProduct']);
@@ -79,6 +85,9 @@ class ResourceController extends Controller
                     }
                     if ($resource === 'customers') {
                         $q->orWhere('identity_number', 'like', $term)->orWhere('phone', 'like', $term)->orWhere('code', 'like', $term);
+                    }
+                    if ($resource === 'staff') {
+                        $q->orWhere('code', 'like', $term)->orWhere('designation', 'like', $term)->orWhere('phone', 'like', $term)->orWhere('email', 'like', $term);
                     }
                 });
             }
@@ -147,6 +156,9 @@ class ResourceController extends Controller
 
             if ($resource === 'promotions' || $r->boolean('force')) {
                 $record->delete();
+            } elseif (in_array($resource, ['categories', 'brands'], true)) {
+                abort_if($record->products()->exists(), 422, 'Cannot delete this record while products are assigned to it. Reassign products or mark it inactive instead.');
+                $record->delete();
             } elseif ($record->isFillable('active') || isset($record->active)) {
                 $record->active = false;
                 $record->save();
@@ -180,7 +192,8 @@ class ResourceController extends Controller
                 abort_if(Company::exists(), 422, 'One company per deployment.');
             }
             if ($resource === 'staff' && ! empty($data['user_id'])) {
-                abort_unless(User::findOrFail($data['user_id'])->branches()->whereKey($data['branch_id'])->exists(), 422, 'Staff user must belong to the branch.');
+                $targetBranchId = (int) ($data['branch_id'] ?? $record->branch_id);
+                abort_unless(User::findOrFail($data['user_id'])->branches()->whereKey($targetBranchId)->exists(), 422, 'Staff user must belong to the branch.');
             }
             if ($resource === 'products') {
                 $user = $r->user();
@@ -195,6 +208,9 @@ class ResourceController extends Controller
                 }
             }
             $record->fill($data)->save();
+            if ($resource === 'branches' && ! $id && ! $r->user()->hasRole('Super Administrator')) {
+                $r->user()->branches()->syncWithoutDetaching([$record->id]);
+            }
             if ($resource === 'products' && ! $id && (float) $r->input('stock', 0) > 0) {
                 $stock = (float) $r->input('stock');
                 $location = null;
@@ -255,7 +271,9 @@ class ResourceController extends Controller
 
             $result = $resource === 'promotions'
                 ? $record->fresh(['product', 'category', 'branch', 'freeProduct', 'buyProduct', 'getProduct'])
-                : $record->fresh();
+                : ($resource === 'products'
+                    ? $record->fresh(['category', 'brand', 'variantRecord.parent'])?->loadCount('variants')
+                    : $record->fresh());
 
             if ($resource === 'products' && isset($result)) {
                 if ($canViewCost ?? false) {
