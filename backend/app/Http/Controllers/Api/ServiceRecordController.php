@@ -197,6 +197,11 @@ class ServiceRecordController extends Controller
         if (! $request->user()->hasRole('Super Administrator')) {
             $query->whereIn('branch_id', $request->user()->branches()->select('branches.id'));
         }
+        if ($request->filled('branch_id')) {
+            $bId = $request->integer('branch_id');
+            BranchAccess::ensure($request->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
         return $query;
     }
 
