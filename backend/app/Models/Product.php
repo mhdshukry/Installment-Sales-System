@@ -28,6 +28,10 @@ class Product extends Model
 
     protected $hidden = ['cost_price', 'average_cost'];
 
+    public ?float $scopedStock = null;
+
+    public ?string $scopedAverageCost = null;
+
     public function getCategoryNameAttribute(): ?string
     {
         return $this->category?->name;
@@ -40,6 +44,10 @@ class Product extends Model
 
     public function getStockAttribute(): float
     {
+        if ($this->scopedStock !== null) {
+            return $this->scopedStock;
+        }
+
         $sum = \Illuminate\Support\Facades\DB::table('stock_balances')
             ->where('product_id', $this->id)
             ->sum('quantity');
@@ -49,6 +57,10 @@ class Product extends Model
 
     public function getAverageCostAttribute(): string
     {
+        if ($this->scopedAverageCost !== null) {
+            return $this->scopedAverageCost;
+        }
+
         $balances = \Illuminate\Support\Facades\DB::table('stock_balances')
             ->where('product_id', $this->id)
             ->where('quantity', '>', 0)
