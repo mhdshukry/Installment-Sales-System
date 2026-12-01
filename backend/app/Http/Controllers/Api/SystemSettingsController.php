@@ -81,13 +81,40 @@ class SystemSettingsController extends Controller
             'sms_on_birthday' => '1',
 
             // POS & Thermal Receipt Branding
-            'company_display_name' => 'T.G. ELECTRONICS & FURNITURE',
-            'receipt_subtitle' => 'Authorized Multi-Brand Electronics & Appliances Dealer',
-            'tax_registration_no' => 'PV-00298412',
-            'support_phone' => '047-2248285 / 077-1234567',
-            'receipt_footer_note' => 'Thank you for your business! Goods sold on hire purchase remain property of T.G. Electronics until final settlement. Inquiries: support@tgelectronics.lk',
+            'company_display_name' => '',
+            'receipt_subtitle' => 'Authorized Retail & Hire Purchase Dealer',
+            'tax_registration_no' => '',
+            'support_phone' => '',
+            'receipt_footer_note' => 'Thank you for your business! Goods sold on hire purchase remain company property until final settlement.',
             'auto_print_receipt' => '1',
+            'a5_format_mode' => 'with_format',
         ];
+    }
+
+    private static function resolveCompanyDefaults(): array
+    {
+        $defaults = self::getDefaults();
+        $company = DB::table('companies')->first();
+
+        if ($company) {
+            if (! empty($company->name)) {
+                $defaults['company_display_name'] = strtoupper((string) $company->name);
+            }
+            if (! empty($company->phone)) {
+                $defaults['support_phone'] = (string) $company->phone;
+            }
+            if (! empty($company->registration_number)) {
+                $defaults['tax_registration_no'] = (string) $company->registration_number;
+            }
+            if (! empty($company->currency)) {
+                $defaults['currency'] = (string) $company->currency;
+            }
+            if (! empty($company->timezone)) {
+                $defaults['timezone'] = (string) $company->timezone;
+            }
+        }
+
+        return $defaults;
     }
 
     public function show(Request $request)
@@ -96,7 +123,7 @@ class SystemSettingsController extends Controller
 
         $stored = DB::table('system_settings')->pluck('value', 'key')->all();
 
-        return response()->json(array_merge(self::getDefaults(), $stored));
+        return response()->json(array_merge(self::resolveCompanyDefaults(), $stored));
     }
 
     public function update(Request $request)
@@ -149,6 +176,7 @@ class SystemSettingsController extends Controller
             'support_phone' => 'nullable|string|max:100',
             'receipt_footer_note' => 'nullable|string|max:1000',
             'auto_print_receipt' => 'nullable',
+            'a5_format_mode' => 'nullable|string|in:with_format,without_format',
         ])->validate();
 
         DB::transaction(function () use ($validated) {
@@ -170,25 +198,7 @@ class SystemSettingsController extends Controller
     {
         Gate::authorize('settings.update');
 
-        $defaults = self::getDefaults();
-        $company = DB::table('companies')->first();
-        if ($company) {
-            if (! empty($company->name)) {
-                $defaults['company_display_name'] = strtoupper((string) $company->name);
-            }
-            if (! empty($company->phone)) {
-                $defaults['support_phone'] = (string) $company->phone;
-            }
-            if (! empty($company->registration_number)) {
-                $defaults['tax_registration_no'] = (string) $company->registration_number;
-            }
-            if (! empty($company->currency)) {
-                $defaults['currency'] = (string) $company->currency;
-            }
-            if (! empty($company->timezone)) {
-                $defaults['timezone'] = (string) $company->timezone;
-            }
-        }
+        $defaults = self::resolveCompanyDefaults();
 
         DB::transaction(function () use ($defaults) {
             foreach ($defaults as $key => $value) {
