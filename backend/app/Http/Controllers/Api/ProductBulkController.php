@@ -210,8 +210,7 @@ class ProductBulkController extends Controller
     public function store(Request $r)
     {
         Gate::authorize('products.create');
-        $currentLimit = (int) ini_get('max_execution_time');
-        if ($currentLimit > 0 && $currentLimit < 120 && function_exists('set_time_limit')) {
+        if (function_exists('set_time_limit')) {
             @set_time_limit(120);
         }
 
@@ -270,7 +269,7 @@ class ProductBulkController extends Controller
             return DB::transaction(function () use ($actor, $items) {
                 $user = $actor;
                 $canViewCost = $user && (
-                    $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+                    $user->hasRole('Super Administrator')
                     || $user->hasPermissionTo('products.view_cost')
                     || $user->hasPermissionTo('inventory.view_cost')
                     || $user->hasPermissionTo('products.update_cost')
