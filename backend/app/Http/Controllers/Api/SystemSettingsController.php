@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class SystemSettingsController extends Controller
 {
@@ -164,6 +166,42 @@ class SystemSettingsController extends Controller
         return $this->show($request);
     }
 
+    public function reset(Request $request)
+    {
+        Gate::authorize('settings.update');
+
+        $defaults = self::getDefaults();
+        $company = DB::table('companies')->first();
+        if ($company) {
+            if (! empty($company->name)) {
+                $defaults['company_display_name'] = strtoupper((string) $company->name);
+            }
+            if (! empty($company->phone)) {
+                $defaults['support_phone'] = (string) $company->phone;
+            }
+            if (! empty($company->registration_number)) {
+                $defaults['tax_registration_no'] = (string) $company->registration_number;
+            }
+            if (! empty($company->currency)) {
+                $defaults['currency'] = (string) $company->currency;
+            }
+            if (! empty($company->timezone)) {
+                $defaults['timezone'] = (string) $company->timezone;
+            }
+        }
+
+        DB::transaction(function () use ($defaults) {
+            foreach ($defaults as $key => $value) {
+                DB::table('system_settings')->updateOrInsert(
+                    ['key' => $key],
+                    ['value' => (string) ($value ?? ''), 'updated_at' => now(), 'created_at' => now()]
+                );
+            }
+        });
+
+        return $this->show($request);
+    }
+
     public function getCompanyProfile(Request $request)
     {
         Gate::authorize('settings.view');
@@ -180,60 +218,122 @@ class SystemSettingsController extends Controller
             $shopGps = json_decode($settings['shop_gps'], true);
         }
 
+        $companyName = trim((string) ($company->name ?? ''));
+        $companyReg = trim((string) ($company->registration_number ?? ''));
+        $companyTax = trim((string) ($company->tax_number ?? ''));
+        $companyPhone = trim((string) ($company->phone ?? ''));
+        $companyEmail = trim((string) ($company->email ?? ''));
+        $companyAddress = trim((string) ($company->address ?? ''));
+
         return response()->json([
             'company_id' => $company->id ?? 1,
-            // Corporate & Legal Identity
-            'company_legal_name' => $settings['company_legal_name'] ?? ($company->name ?? 'T.G. ELECTRONICS & FURNITURE (PVT) LTD'),
-            'company_display_name' => $settings['company_display_name'] ?? 'T.G. ELECTRONICS & FURNITURE',
-            'trade_name' => $settings['trade_name'] ?? 'T.G. Electronics',
-            'registration_number' => $settings['registration_number'] ?? ($settings['tax_registration_no'] ?? ($company->registration_number ?? 'PV-00298412')),
-            'tax_number' => $settings['vat_tin_no'] ?? ($company->tax_number ?? '104829102-7000'),
+            // Corporate & Legal Identity (derived from system_settings & companies table; no fake personal/tax strings)
+            'company_legal_name' => $settings['company_legal_name'] ?? $companyName,
+            'company_display_name' => $settings['company_display_name'] ?? ($companyName !== '' ? strtoupper($companyName) : ''),
+            'trade_name' => $settings['trade_name'] ?? $companyName,
+            'registration_number' => $settings['registration_number'] ?? ($settings['tax_registration_no'] ?? $companyReg),
+            'tax_number' => $settings['vat_tin_no'] ?? $companyTax,
             'business_type' => $settings['business_type'] ?? 'Private Limited Company (Hire Purchase & Retail)',
-            'incorporation_date' => $settings['incorporation_date'] ?? '2016-03-15',
+            'incorporation_date' => $settings['incorporation_date'] ?? '',
 
             // Contact & Communications
-            'official_hotline' => $settings['official_hotline'] ?? ($company->phone ?? '011-2345678'),
-            'support_phone' => $settings['support_phone'] ?? '047-2248285 / 077-1234567',
-            'company_email' => $settings['company_email'] ?? ($company->email ?? 'info@tgelectronics.lk'),
-            'billing_email' => $settings['billing_email'] ?? 'accounts@tgelectronics.lk',
-            'official_website' => $settings['official_website'] ?? 'https://tgelectronics.lk',
+            'official_hotline' => $settings['official_hotline'] ?? $companyPhone,
+            'support_phone' => $settings['support_phone'] ?? $companyPhone,
+            'company_email' => $settings['company_email'] ?? $companyEmail,
+            'billing_email' => $settings['billing_email'] ?? '',
+            'official_website' => $settings['official_website'] ?? '',
 
             // Registered Corporate Address
-            'head_office_address' => $settings['head_office_address'] ?? ($company->address ?? 'No. 452 Galle Road, Colombo 03, Sri Lanka'),
-            'head_office_city' => $settings['head_office_city'] ?? 'Colombo',
-            'head_office_postal_code' => $settings['head_office_postal_code'] ?? '00300',
+            'head_office_address' => $settings['head_office_address'] ?? $companyAddress,
+            'head_office_city' => $settings['head_office_city'] ?? '',
+            'head_office_postal_code' => $settings['head_office_postal_code'] ?? '',
             'head_office_country' => $settings['head_office_country'] ?? 'Sri Lanka',
 
             // Corporate Branding & Document Letterhead
             'company_logo' => $settings['company_logo'] ?? '',
             'company_seal' => $settings['company_seal'] ?? '',
-            'receipt_subtitle' => $settings['receipt_subtitle'] ?? 'Authorized Multi-Brand Electronics & Appliances Dealer',
-            'receipt_footer_note' => $settings['receipt_footer_note'] ?? 'Thank you for your business! Goods sold on hire purchase remain property of T.G. Electronics until final settlement. Inquiries: support@tgelectronics.lk',
+            'receipt_subtitle' => $settings['receipt_subtitle'] ?? '',
+            'receipt_footer_note' => $settings['receipt_footer_note'] ?? '',
             'brand_primary_color' => $settings['brand_primary_color'] ?? '#F92A00',
-            'brand_accent_color' => $settings['brand_accent_color'] ?? '#171C23',
+            'brand_accent_color' => $settings['brand_accent_color'] ?? '#111827',
 
             // Banking & Settlement Accounts
-            'bank_name' => $settings['bank_name'] ?? 'Commercial Bank of Ceylon',
-            'bank_branch' => $settings['bank_branch'] ?? 'Colombo City Office',
-            'bank_account_name' => $settings['bank_account_name'] ?? 'T.G. Electronics & Furniture (Pvt) Ltd',
-            'bank_account_no' => $settings['bank_account_no'] ?? '1000294821',
-            'bank_swift_code' => $settings['bank_swift_code'] ?? 'CCEYLKLY',
+            'bank_name' => $settings['bank_name'] ?? '',
+            'bank_branch' => $settings['bank_branch'] ?? '',
+            'bank_account_name' => $settings['bank_account_name'] ?? '',
+            'bank_account_no' => $settings['bank_account_no'] ?? '',
+            'bank_swift_code' => $settings['bank_swift_code'] ?? '',
 
             // Authorized Executive Signatories
-            'director_name' => $settings['director_name'] ?? 'T.G. Premasiri (Managing Director)',
-            'accountant_name' => $settings['accountant_name'] ?? 'Dilani Silva (Head of Finance)',
-            'operations_head' => $settings['operations_head'] ?? 'Nuwan Pradeep (Head of Retail & Logistics)',
+            'director_name' => $settings['director_name'] ?? '',
+            'accountant_name' => $settings['accountant_name'] ?? '',
+            'operations_head' => $settings['operations_head'] ?? '',
 
             // Localization & Defaults
-            'currency' => $company->currency ?? 'LKR',
+            'currency' => $company->currency ?? ($settings['currency'] ?? 'LKR'),
             'currency_symbol' => $settings['currency_symbol'] ?? 'Rs.',
-            'timezone' => $company->timezone ?? 'Asia/Colombo',
+            'timezone' => $company->timezone ?? ($settings['timezone'] ?? 'Asia/Colombo'),
 
             // Enterprise Hierarchy Metrics
             'branches_count' => $branchesCount,
             'warehouses_count' => $warehousesCount,
             'vehicles_count' => $vehiclesCount,
             'shop_gps' => $shopGps,
+        ]);
+    }
+
+    public function uploadCompanyMedia(Request $request)
+    {
+        Gate::authorize('settings.update');
+
+        $validated = $request->validate([
+            'file' => 'required|file|image|mimes:png,jpg,jpeg,webp|max:4096',
+            'type' => 'required|string|in:company_logo,company_seal',
+        ]);
+
+        $file = $request->file('file');
+        $type = $validated['type'];
+        $ext = strtolower($file->extension() ?: $file->getClientOriginalExtension() ?: 'png');
+        $filename = $type . '_' . time() . '_' . Str::random(8) . '.' . $ext;
+
+        // Clean up any previously uploaded branding media file for this slot
+        $previousValue = (string) DB::table('system_settings')->where('key', $type)->value('value');
+        $prefix = '/api/v1/company-profile/media/';
+        if (str_starts_with($previousValue, $prefix)) {
+            $oldName = basename(substr($previousValue, strlen($prefix)));
+            if (preg_match('/^[A-Za-z0-9_]+\.(png|jpe?g|webp)$/i', $oldName)) {
+                Storage::disk('local')->delete('company-branding/' . $oldName);
+            }
+        }
+
+        Storage::disk('local')->putFileAs('company-branding', $file, $filename);
+        $url = $prefix . $filename;
+
+        DB::table('system_settings')->updateOrInsert(
+            ['key' => $type],
+            ['value' => $url, 'updated_at' => now(), 'created_at' => now()]
+        );
+
+        return response()->json([
+            'type' => $type,
+            'url' => $url,
+            'filename' => $file->getClientOriginalName(),
+        ], 201);
+    }
+
+    public function showCompanyMedia(string $filename)
+    {
+        if (! preg_match('/^[A-Za-z0-9_]+\.(png|jpe?g|webp)$/i', $filename)) {
+            abort(404);
+        }
+
+        $relativePath = 'company-branding/' . $filename;
+        if (! Storage::disk('local')->exists($relativePath)) {
+            abort(404);
+        }
+
+        return Storage::disk('local')->response($relativePath, $filename, [
+            'Cache-Control' => 'public, max-age=86400',
         ]);
     }
 
