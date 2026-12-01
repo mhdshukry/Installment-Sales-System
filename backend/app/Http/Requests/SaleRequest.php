@@ -51,6 +51,7 @@ class SaleRequest extends FormRequest
     {
         return ['inventory_location_id' => 'required|integer|exists:inventory_locations,id', 'customer_id' => 'nullable|integer|exists:customers,id',
             'installment_scheme_version_id' => 'nullable|integer|exists:installment_scheme_versions,id',
+            'sale_type' => 'sometimes|nullable|in:cash,wholesale,installment',
             'trip_id' => 'nullable|integer|exists:trips,id',
             'first_due_date' => 'required_with:installment_scheme_version_id|date_format:Y-m-d|after_or_equal:today',
             'idempotency_key' => 'required|uuid', 'items' => 'required|array|min:1|max:100',
