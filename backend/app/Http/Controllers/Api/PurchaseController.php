@@ -19,7 +19,7 @@ class PurchaseController extends Controller
 
         $query = BranchAccess::query(Purchase::query(), $r->user())
             ->with(['supplier:id,name,code', 'warehouse:id,name,code', 'creator:id,name', 'approver:id,name'])
-            ->withCount('items');
+            ->withCount(['items', 'receipts']);
 
         if ($r->filled('supplier_id')) {
             $query->where('supplier_id', (int) $r->query('supplier_id'));
@@ -39,7 +39,7 @@ class PurchaseController extends Controller
         Gate::authorize('purchases.view');
 
         return BranchAccess::query(Purchase::query(), $r->user())
-            ->with(['items.product', 'supplier', 'warehouse', 'creator', 'approver'])
+            ->with(['items.product', 'items.receiptItems', 'supplier', 'warehouse', 'creator', 'approver', 'receipts.receiver:id,name', 'receipts.items.product:id,name,sku'])
             ->findOrFail($id);
     }
 
@@ -73,9 +73,23 @@ class PurchaseController extends Controller
 
     public function receive(Request $r, int $id, PurchaseService $service)
     {
-        $data = $r->validate(['idempotency_key' => 'required|uuid']);
+        $data = $r->validate([
+            'idempotency_key' => 'required|uuid',
+            'supplier_invoice' => 'nullable|string|max:255',
+            'notes' => 'nullable|string|max:2000',
+            'auto_generate_serials' => 'sometimes|boolean',
+            'lines' => 'sometimes|array|min:1|max:100',
+            'lines.*.purchase_item_id' => 'sometimes|integer',
+            'lines.*.product_id' => 'required_without:lines.*.purchase_item_id|integer',
+            'lines.*.quantity_received' => 'required|numeric|gt:0|max:100000|decimal:0,3',
+            'lines.*.auto_generate_serials' => 'sometimes|boolean',
+            'lines.*.tracking.batches.*.cost_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'lines.*.tracking.batches.*.cash_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'lines.*.tracking.batches.*.wholesale_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'lines.*.tracking.batches.*.installment_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+        ] + \App\Support\TrackingRules::for('lines.*.tracking'));
 
-        return $service->receive($r->user(), $id, $data['idempotency_key']);
+        return $service->receive($r->user(), $id, $data['idempotency_key'], $data);
     }
 
     public function destroy(Request $r, int $id)
