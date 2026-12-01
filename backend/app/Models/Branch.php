@@ -6,7 +6,17 @@ use Illuminate\Database\Eloquent\Model;
 
 class Branch extends Model
 {
-    protected $fillable = ['company_id', 'code', 'name', 'address', 'phone', 'active'];
+    protected $fillable = [
+        'company_id',
+        'code',
+        'name',
+        'branch_type',
+        'address',
+        'phone',
+        'email',
+        'manager_name',
+        'active',
+    ];
 
     protected $casts = ['active' => 'boolean'];
 
