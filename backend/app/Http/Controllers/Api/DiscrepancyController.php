@@ -7,6 +7,7 @@ use App\Models\Trip;
 use App\Services\AuditService;
 use App\Services\IdempotencyService;
 use App\Services\TripService;
+use App\Support\BranchAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -38,6 +39,12 @@ class DiscrepancyController extends Controller
 
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('t.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        if ($r->filled('branch_id')) {
+            $bId = (int) $r->query('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('t.branch_id', $bId);
         }
 
         if ($r->filled('trip_id')) {
