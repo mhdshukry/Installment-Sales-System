@@ -26,6 +26,11 @@ class ReturnController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $q->whereIn('sr.branch_id', $r->user()->branches()->select('branches.id'));
         }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $q->where('sr.branch_id', $bId);
+        }
 
         $records = $q->select(
             'sr.*',
