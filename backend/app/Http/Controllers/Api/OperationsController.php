@@ -390,18 +390,46 @@ class OperationsController extends Controller
         });
     }
 
+    private function assetBaseQuery(Request $r)
+    {
+        $query = DB::table('assets as a')
+            ->leftJoin('branches as b', 'b.id', '=', 'a.branch_id')
+            ->leftJoin('staff as s', 's.id', '=', 'a.staff_id')
+            ->select(
+                'a.*',
+                'b.name as branch_name',
+                'b.code as branch_code',
+                's.name as staff_name',
+                's.code as staff_code',
+                's.designation as staff_designation'
+            );
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('a.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+
+        return $query;
+    }
+
     public function assets(Request $r)
     {
         Gate::authorize('assets.view');
 
-        return $this->scoped($r, 'assets')->latest('id')->paginate(25);
+        return $this->assetBaseQuery($r)->orderByDesc('a.id')->paginate(25);
     }
 
     public function assetShow(Request $r, int $id)
     {
         Gate::authorize('assets.view');
-        $asset = $this->scoped($r, 'assets')->where('id', $id)->first();
+        $asset = $this->assetBaseQuery($r)->where('a.id', $id)->first();
         abort_unless($asset, 404, 'Asset not found.');
+
+        $asset->events = DB::table('asset_events as ae')
+            ->leftJoin('users as u', 'u.id', '=', 'ae.actor_id')
+            ->where('ae.asset_id', $id)
+            ->select('ae.*', 'u.name as actor_name')
+            ->orderByDesc('ae.id')
+            ->get();
 
         return response()->json($asset);
     }
@@ -415,8 +443,13 @@ class OperationsController extends Controller
         $data = $r->validate([
             'code' => 'sometimes|string|max:40|unique:assets,code,'.$id,
             'name' => 'sometimes|string|max:255',
+            'category' => 'nullable|string|max:120',
+            'serial_number' => 'nullable|string|max:120',
+            'location_detail' => 'nullable|string|max:255',
             'purchased_on' => 'sometimes|date_format:Y-m-d|before_or_equal:today',
             'purchase_cost' => 'sometimes|numeric|min:0|max:99999999|decimal:0,2',
+            'useful_life_months' => 'nullable|integer|min:1|max:600',
+            'notes' => 'nullable|string|max:4000',
             'staff_id' => 'nullable|integer|exists:staff,id',
             'branch_id' => 'sometimes|integer|exists:branches,id',
         ]);
@@ -428,26 +461,41 @@ class OperationsController extends Controller
             abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === $targetBranch, 422, 'Staff belongs to another branch.');
         }
         DB::table('assets')->where('id', $id)->update($data + ['updated_at' => now()]);
+        app(AuditService::class)->record($r->user()->id, $targetBranch, 'assets.update', 'asset', $id);
 
-        return response()->json(DB::table('assets')->find($id));
+        return response()->json($this->assetBaseQuery($r)->where('a.id', $id)->first());
     }
 
     public function asset(Request $r)
     {
         Gate::authorize('assets.create');
-        $data = $r->validate(['branch_id' => 'required|integer|exists:branches,id', 'code' => 'required|string|max:40|unique:assets,code', 'name' => 'required|string|max:255',
-            'purchased_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'purchase_cost' => 'required|numeric|min:0|max:99999999|decimal:0,2', 'staff_id' => 'nullable|integer|exists:staff,id']);
+        $data = $r->validate([
+            'branch_id' => 'required|integer|exists:branches,id',
+            'code' => 'required|string|max:40|unique:assets,code',
+            'name' => 'required|string|max:255',
+            'category' => 'nullable|string|max:120',
+            'serial_number' => 'nullable|string|max:120',
+            'location_detail' => 'nullable|string|max:255',
+            'purchased_on' => 'required|date_format:Y-m-d|before_or_equal:today',
+            'purchase_cost' => 'required|numeric|min:0|max:99999999|decimal:0,2',
+            'useful_life_months' => 'nullable|integer|min:1|max:600',
+            'notes' => 'nullable|string|max:4000',
+            'staff_id' => 'nullable|integer|exists:staff,id',
+            'status' => 'sometimes|in:active,maintenance',
+        ]);
         BranchAccess::ensure($r->user(), $data['branch_id']);
         if (! empty($data['staff_id'])) {
             abort_unless(Staff::findOrFail($data['staff_id'])->branch_id === (int) $data['branch_id'], 422, 'Staff belongs to another branch.');
         }
 
         return DB::transaction(function () use ($r, $data) {
-            $id = DB::table('assets')->insertGetId($data + ['status' => 'active', 'created_at' => now(), 'updated_at' => now()]);
+            $status = $data['status'] ?? 'active';
+            unset($data['status']);
+            $id = DB::table('assets')->insertGetId($data + ['status' => $status, 'created_at' => now(), 'updated_at' => now()]);
             DB::table('asset_events')->insert(['asset_id' => $id, 'actor_id' => $r->user()->id, 'type' => 'registered', 'note' => 'Asset registered', 'created_at' => now()]);
             app(AuditService::class)->record($r->user()->id, $data['branch_id'], 'assets.create', 'asset', $id);
 
-            return response()->json(DB::table('assets')->find($id), 201);
+            return response()->json($this->assetBaseQuery($r)->where('a.id', $id)->first(), 201);
         });
     }
 
