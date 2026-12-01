@@ -18,7 +18,7 @@ class InventoryController extends Controller
         Gate::authorize('inventory.view');
         $user = $r->user();
         $canViewCost = $user && (
-            $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+            $user->hasRole('Super Administrator')
             || $user->hasPermissionTo('inventory.view_cost')
             || $user->hasPermissionTo('products.view_cost')
         );
@@ -55,9 +55,104 @@ class InventoryController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('l.branch_id', $r->user()->branches()->select('branches.id'));
         }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('l.branch_id', $bId);
+        }
         if (isset($data['product_id'])) $query->where('p.id', $data['product_id']);
 
-        return $query->orderBy('batch.id')->orderBy('l.id')->paginate($data['per_page'] ?? 50);
+        $paginated = $query->orderBy('batch.id')->orderBy('l.id')->paginate($data['per_page'] ?? 50);
+
+        $batchIds = $paginated->getCollection()->pluck('id')->unique()->values()->all();
+        if (! empty($batchIds)) {
+            $movements = DB::table('tracking_movements as tm')
+                ->join('stock_movements as sm', 'sm.id', '=', 'tm.stock_movement_id')
+                ->whereIn('tm.product_batch_id', $batchIds)
+                ->where('tm.quantity', '>', 0)
+                ->orderBy('tm.id')
+                ->get(['tm.product_batch_id', 'tm.quantity as received_qty', 'sm.type', 'sm.operation_id', 'sm.reason', 'sm.created_at as movement_at']);
+
+            $opIds = $movements->pluck('operation_id')->filter()->unique()->values()->all();
+            $purchasesByRef = ! empty($opIds)
+                ? DB::table('purchases as pur')
+                    ->leftJoin('suppliers as sup', 'sup.id', '=', 'pur.supplier_id')
+                    ->whereIn('pur.reference', $opIds)
+                    ->get([
+                        'pur.id as purchase_id',
+                        'pur.reference as purchase_reference',
+                        'pur.document_number as po_number',
+                        'pur.supplier_id',
+                        'sup.name as supplier_name',
+                        'pur.created_at as purchase_created_at',
+                    ])
+                    ->keyBy('purchase_reference')
+                : collect();
+
+            $grnNumbers = [];
+            foreach ($movements as $m) {
+                if (preg_match('/^GRN\s+([^\s(]+)/i', (string) $m->reason, $matches)) {
+                    $grnNumbers[] = $matches[1];
+                }
+            }
+            $receiptsByGrn = ! empty($grnNumbers)
+                ? DB::table('purchase_receipts as pr')
+                    ->join('purchases as pur', 'pur.id', '=', 'pr.purchase_id')
+                    ->leftJoin('suppliers as sup', 'sup.id', '=', 'pur.supplier_id')
+                    ->whereIn('pr.grn_number', array_unique($grnNumbers))
+                    ->get([
+                        'pr.grn_number',
+                        'pr.received_at',
+                        'pur.id as purchase_id',
+                        'pur.reference as purchase_reference',
+                        'pur.document_number as po_number',
+                        'pur.supplier_id',
+                        'sup.name as supplier_name',
+                    ])
+                    ->keyBy('grn_number')
+                : collect();
+
+            $metaByBatch = [];
+            $initialQtyByBatch = [];
+            foreach ($movements as $m) {
+                $bid = (int) $m->product_batch_id;
+                $initialQtyByBatch[$bid] = ($initialQtyByBatch[$bid] ?? 0.0) + (float) $m->received_qty;
+                if (isset($metaByBatch[$bid])) {
+                    continue;
+                }
+                if ($m->type === 'purchase') {
+                    $grnCode = null;
+                    if (preg_match('/^GRN\s+([^\s(]+)/i', (string) $m->reason, $matches)) {
+                        $grnCode = $matches[1];
+                    }
+                    $receipt = $grnCode ? $receiptsByGrn->get($grnCode) : null;
+                    $purchase = $receipt ?: $purchasesByRef->get((string) $m->operation_id);
+                    $metaByBatch[$bid] = [
+                        'supplier_id' => $purchase->supplier_id ?? 0,
+                        'supplier_name' => $purchase->supplier_name ?? null,
+                        'po_number' => $purchase->po_number ?? ($purchase->purchase_reference ?? null),
+                        'grn_number' => $grnCode ?: 'GRN',
+                        'purchase_date' => isset($receipt->received_at)
+                            ? substr((string) $receipt->received_at, 0, 10)
+                            : substr((string) ($m->movement_at ?? ''), 0, 10),
+                    ];
+                }
+            }
+
+            $paginated->getCollection()->transform(function ($row) use ($metaByBatch, $initialQtyByBatch) {
+                $bid = (int) $row->id;
+                $meta = $metaByBatch[$bid] ?? [];
+                $row->supplier_id = $meta['supplier_id'] ?? 0;
+                $row->supplier_name = $meta['supplier_name'] ?? 'Direct Stock / Opening';
+                $row->po_number = $meta['po_number'] ?? 'Opening Stock';
+                $row->grn_number = $meta['grn_number'] ?? 'ADJ';
+                $row->purchase_date = $meta['purchase_date'] ?? substr((string) $row->created_at, 0, 10);
+                $row->initial_quantity = $initialQtyByBatch[$bid] ?? (float) $row->quantity;
+                return $row;
+            });
+        }
+
+        return $paginated;
     }
 
     public function updateBatchPrices(Request $r, int $id)
@@ -84,7 +179,7 @@ class InventoryController extends Controller
         Gate::authorize('inventory.view');
         $user = $r->user();
         $canViewCost = $user && (
-            $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+            $user->hasRole('Super Administrator')
             || $user->hasPermissionTo('inventory.view_cost')
             || $user->hasPermissionTo('products.view_cost')
         );
@@ -92,7 +187,14 @@ class InventoryController extends Controller
         $perPage = (int) $r->query('per_page', 50);
         $valuationExpr = $canViewCost ? 'COALESCE(SUM(quantity * average_cost), 0)' : '0';
 
-        return BranchAccess::query(InventoryLocation::query(), $r->user())
+        $locQuery = BranchAccess::query(InventoryLocation::query(), $r->user());
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $locQuery->where('branch_id', $bId);
+        }
+
+        return $locQuery
             ->select('inventory_locations.*')
             ->selectSub(DB::table('stock_balances')->selectRaw($valuationExpr)->whereColumn('inventory_location_id', 'inventory_locations.id'), 'valuation_lkr')
             ->with(['branch:id,name,code', 'warehouse:id,name,code,address', 'vehicle:id,registration_number,make,model'])
@@ -110,7 +212,7 @@ class InventoryController extends Controller
 
         $user = $r->user();
         $canViewCost = $user && (
-            $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+            $user->hasRole('Super Administrator')
             || $user->hasPermissionTo('inventory.view_cost')
             || $user->hasPermissionTo('products.view_cost')
         );
@@ -136,7 +238,7 @@ class InventoryController extends Controller
 
         $user = $r->user();
         $canViewCost = $user && (
-            $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Warehouse Manager', 'Purchasing Manager', 'Finance Manager', 'Accountant', 'Inventory Manager'])
+            $user->hasRole('Super Administrator')
             || $user->hasPermissionTo('inventory.view_cost')
             || $user->hasPermissionTo('products.view_cost')
         );
@@ -207,6 +309,11 @@ class InventoryController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('r.branch_id', $r->user()->branches()->select('branches.id'));
         }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('r.branch_id', $bId);
+        }
 
         $perPage = (int) $r->query('per_page', 50);
         $paginated = $query->orderByDesc('r.id')->paginate($perPage);
@@ -263,9 +370,12 @@ class InventoryController extends Controller
         $record->quantity = $payload['quantity'] ?? 0;
         $record->direction = $payload['direction'] ?? 'out';
         $record->reason = $payload['reason'] ?? '';
+        $record->tracking = $payload['tracking'] ?? null;
         $record->warehouse_name = $record->location_id ? InventoryLocation::find($record->location_id)?->name : 'Warehouse';
         $record->destination_name = $record->destination_id ? InventoryLocation::find($record->destination_id)?->name : null;
-        $record->product_name = $record->product_id ? \App\Models\Product::find($record->product_id)?->name : 'Product';
+        $product = $record->product_id ? \App\Models\Product::find($record->product_id) : null;
+        $record->product_name = $product?->name ?? 'Product';
+        $record->product_sku = $product?->sku;
 
         return response()->json($record);
     }
@@ -279,17 +389,45 @@ class InventoryController extends Controller
         abort_unless($request->status === 'pending', 409, 'Only pending requests can be modified.');
 
         $data = $r->validate([
+            'location_id' => 'sometimes|required|integer|exists:inventory_locations,id',
+            'product_id' => 'sometimes|required|integer|exists:products,id',
             'quantity' => 'sometimes|required|numeric|gt:0|max:9999999|decimal:0,3',
             'reason' => 'sometimes|required|string|min:5|max:2000',
             'direction' => 'sometimes|required|in:in,out',
-        ]);
+        ] + \App\Support\TrackingRules::for('tracking'));
 
         $payload = json_decode($request->payload, true) ?: [];
-        if (isset($data['quantity'])) $payload['quantity'] = (float) $data['quantity'];
-        if (isset($data['reason'])) $payload['reason'] = (string) $data['reason'];
-        if (isset($data['direction'])) $payload['direction'] = (string) $data['direction'];
+        $branchId = $request->branch_id;
+
+        if (isset($data['location_id'])) {
+            $location = InventoryLocation::findOrFail((int) $data['location_id']);
+            BranchAccess::ensure($r->user(), $location->branch_id);
+            abort_unless($location->type === 'warehouse', 422, 'Adjustments require a warehouse.');
+            $payload['location_id'] = $location->id;
+            $branchId = $location->branch_id;
+        }
+        if (isset($data['product_id'])) {
+            $payload['product_id'] = (int) $data['product_id'];
+        }
+        if (isset($data['quantity'])) {
+            $payload['quantity'] = (float) $data['quantity'];
+        }
+        if (isset($data['reason'])) {
+            $payload['reason'] = (string) $data['reason'];
+        }
+        if (isset($data['direction'])) {
+            $payload['direction'] = (string) $data['direction'];
+        }
+        if (array_key_exists('tracking', $data)) {
+            if (! empty($data['tracking']['serials']) || ! empty($data['tracking']['batches'])) {
+                $payload['tracking'] = $data['tracking'];
+            } else {
+                unset($payload['tracking']);
+            }
+        }
 
         DB::table('stock_adjustment_requests')->where('id', $id)->update([
+            'branch_id' => $branchId,
             'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
             'updated_at' => now(),
         ]);
