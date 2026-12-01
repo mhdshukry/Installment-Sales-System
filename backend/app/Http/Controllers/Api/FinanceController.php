@@ -21,17 +21,57 @@ class FinanceController extends Controller
         Gate::authorize('wallets.view');
         $data = $r->validate(['type' => 'sometimes|in:salary,advance,reimbursement,repayment,commission', 'per_page' => 'sometimes|integer|min:1|max:100']);
         $query = DB::table('staff_wallet_requests as w')->join('staff as s', 's.id', '=', 'w.staff_id')
+            ->leftJoin('users as creator', 'creator.id', '=', 'w.created_by')
             ->leftJoin('users as approver', 'approver.id', '=', 'w.approved_by')
-            ->select('w.*', 's.name as staff_name', 's.branch_id', 'approver.name as approver_name');
+            ->select('w.*', 's.name as staff_name', 's.code as staff_code', 's.branch_id', 'creator.name as requester_name', 'approver.name as approver_name');
         if (! $r->user()->hasRole('Super Administrator')) $query->whereIn('s.branch_id', $r->user()->branches()->select('branches.id'));
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('s.branch_id', $bId);
+        }
         if (isset($data['type'])) $query->where('w.type', $data['type']);
         return $query->orderByDesc('w.id')->paginate($data['per_page'] ?? 50);
+    }
+
+    public function showWalletRequest(Request $r, int $id)
+    {
+        Gate::authorize('wallets.view');
+        $row = DB::table('staff_wallet_requests as w')
+            ->join('staff as s', 's.id', '=', 'w.staff_id')
+            ->leftJoin('branches as b', 'b.id', '=', 's.branch_id')
+            ->leftJoin('users as creator', 'creator.id', '=', 'w.created_by')
+            ->leftJoin('users as approver', 'approver.id', '=', 'w.approved_by')
+            ->where('w.id', $id)
+            ->select(
+                'w.*',
+                's.name as staff_name',
+                's.code as staff_code',
+                's.designation as staff_designation',
+                's.branch_id',
+                's.active as staff_active',
+                'b.name as branch_name',
+                'creator.name as requester_name',
+                'approver.name as approver_name'
+            )
+            ->first();
+        abort_unless($row, 404, 'Wallet request not found.');
+        BranchAccess::ensure($r->user(), (int) $row->branch_id);
+
+        $balance = DB::table('v_staff_wallet_balances')->where('staff_id', $row->staff_id)->value('balance');
+        $row->staff_wallet_balance = bcadd((string) ($balance ?? '0'), '0', 2);
+
+        return response()->json($row);
     }
 
     public function updateWalletRequest(Request $r, int $id)
     {
         Gate::authorize('wallets.create');
-        $data = $r->validate(['amount' => 'required|numeric|gt:0|max:99999999|decimal:0,2', 'reason' => 'required|string|min:5|max:2000']);
+        $data = $r->validate([
+            'type' => 'sometimes|required|in:salary,advance,reimbursement,repayment,commission',
+            'amount' => 'required|numeric|gt:0|max:99999999|decimal:0,2',
+            'reason' => 'required|string|min:5|max:2000',
+        ]);
         return DB::transaction(function () use ($r, $id, $data) {
             $row = DB::table('staff_wallet_requests')->where('id', $id)->lockForUpdate()->first();
             abort_unless($row, 404);
@@ -68,8 +108,17 @@ class FinanceController extends Controller
         $purchase = Purchase::findOrFail($id);
         BranchAccess::ensure($r->user(), $purchase->branch_id);
         $paid = DB::table('supplier_payments')->where('purchase_id', $id)->where('status', 'approved')->sum('amount');
+        $payableTotal = $purchase->payableTotal();
 
-        return ['purchase_id' => $id, 'total' => $purchase->total, 'paid' => bcadd((string) $paid, '0', 2), 'outstanding' => bcsub($purchase->total, (string) $paid, 2), 'payments' => DB::table('supplier_payments')->where('purchase_id', $id)->orderBy('id')->get()];
+        return [
+            'purchase_id' => $id,
+            'status' => $purchase->status,
+            'ordered_total' => $purchase->total,
+            'total' => $payableTotal,
+            'paid' => bcadd((string) $paid, '0', 2),
+            'outstanding' => bcsub($payableTotal, (string) $paid, 2),
+            'payments' => DB::table('supplier_payments')->where('purchase_id', $id)->orderBy('id')->get(),
+        ];
     }
 
     public function supplierPayment(Request $r, int $id, IdempotencyService $keys)
@@ -81,9 +130,10 @@ class FinanceController extends Controller
         return response()->json($keys->run($r->user(), 'supplier_payments.create', $data['idempotency_key'], ['purchase_id' => $id] + $data, function () use ($r, $id, $data) {
             $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
             BranchAccess::ensure($r->user(), $purchase->branch_id);
-            abort_unless($purchase->status === 'received', 422, 'Receive the purchase before paying.');
-            $committed = DB::table('supplier_payments')->where('purchase_id', $id)->sum('amount');
-            abort_if(Decimal::scaled((string) $committed) + Decimal::scaled((string) $data['amount']) > Decimal::scaled($purchase->total), 422, 'Payment exceeds uncommitted purchase balance.');
+            abort_unless(in_array($purchase->status, ['partial', 'received'], true), 422, 'Receive goods before recording supplier payment.');
+            $payableTotal = $purchase->payableTotal();
+            $committed = DB::table('supplier_payments')->where('purchase_id', $id)->whereIn('status', ['pending', 'approved'])->sum('amount');
+            abort_if(Decimal::scaled((string) $committed) + Decimal::scaled((string) $data['amount']) > Decimal::scaled($payableTotal), 422, 'Payment exceeds uncommitted received purchase balance.');
             $payment = DB::table('supplier_payments')->insertGetId(['receipt' => (string) Str::uuid(), 'purchase_id' => $id, 'created_by' => $r->user()->id, 'amount' => $data['amount'], 'method' => $data['method'],
                 'external_reference' => $data['external_reference'] ?? null, 'status' => 'pending', 'created_at' => now(), 'updated_at' => now()]);
             app(AuditService::class)->record($r->user()->id, $purchase->branch_id, 'supplier_payments.create', 'supplier_payment', $payment);
@@ -104,8 +154,9 @@ class FinanceController extends Controller
             BranchAccess::ensure($r->user(), $purchase->branch_id);
             abort_if($payment->created_by === $r->user()->id, 403, 'Maker cannot approve their own supplier payment.');
             abort_unless($payment->status === 'pending', 409, 'Payment already processed.');
+            $payableTotal = $purchase->payableTotal();
             $paid = DB::table('supplier_payments')->where('purchase_id', $purchase->id)->where('status', 'approved')->sum('amount');
-            abort_if(Decimal::scaled((string) $paid) + Decimal::scaled($payment->amount) > Decimal::scaled($purchase->total), 422, 'Payment would exceed purchase balance.');
+            abort_if(Decimal::scaled((string) $paid) + Decimal::scaled($payment->amount) > Decimal::scaled($payableTotal), 422, 'Payment would exceed received purchase balance.');
             DB::table('supplier_payments')->where('id', $id)->update(['status' => 'approved', 'approved_by' => $r->user()->id, 'updated_at' => now()]);
             app(AuditService::class)->record($r->user()->id, $purchase->branch_id, 'supplier_payments.approve', 'supplier_payment', $id);
 
