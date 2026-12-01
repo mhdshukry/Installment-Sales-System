@@ -18,6 +18,11 @@ class OrderController extends Controller
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
         }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            \App\Support\BranchAccess::ensure($r->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
 
         $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
         $orders = $query->latest('id')->paginate($perPage);
@@ -60,6 +65,11 @@ class OrderController extends Controller
         $query = DB::table($type);
         if (! $r->user()->hasRole('Super Administrator')) {
             $query->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
+        }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            \App\Support\BranchAccess::ensure($r->user(), $bId);
+            $query->where('branch_id', $bId);
         }
         $order = $query->where('id', $id)->first();
         abort_unless($order, 404);
