@@ -10,6 +10,8 @@
 
 Installment365 ERP is a production-oriented, single-tenant Enterprise Resource Planning platform tailored for retail electronics, furniture, home appliance, and mobile vehicle distribution businesses. Built with strict branch data isolation, maker-checker financial controls, append-only double-entry ledgers, and atomic stock valuation.
 
+<img width="958" height="497" alt="Screenshot 2026-12-02 162545" src="https://github.com/user-attachments/assets/6f735a0b-3f78-474e-b827-032c3810b32e" />
+
 ---
 
 ## Table of Contents
