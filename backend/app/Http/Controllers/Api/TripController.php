@@ -28,7 +28,25 @@ class TripController extends Controller
             $query->whereHas('staff', fn ($q) => $q->where('users.id', $r->user()->id));
         }
 
-        return $query->latest('id')->paginate(50);
+        $paginated = $query->latest('id')->paginate(50);
+        $tripIds = collect($paginated->items())->pluck('id')->all();
+
+        if ($tripIds !== []) {
+            $discCounts = \Illuminate\Support\Facades\DB::table('trip_discrepancies')
+                ->whereIn('trip_id', $tripIds)
+                ->selectRaw("trip_id, COUNT(*) as total_count, SUM(CASE WHEN status != 'approved' THEN 1 ELSE 0 END) as pending_count")
+                ->groupBy('trip_id')
+                ->get()
+                ->keyBy('trip_id');
+
+            foreach ($paginated->items() as $trip) {
+                $row = $discCounts->get($trip->id);
+                $trip->setAttribute('discrepancies_count', (int) ($row->total_count ?? 0));
+                $trip->setAttribute('discrepancies_pending', (int) ($row->pending_count ?? 0));
+            }
+        }
+
+        return $paginated;
     }
 
     public function show(Request $r, int $id, TripService $service)
