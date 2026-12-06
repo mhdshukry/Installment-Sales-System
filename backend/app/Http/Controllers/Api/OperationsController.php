@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Staff;
 use App\Models\Trip;
+use App\Models\Vehicle;
 use App\Services\AuditService;
 use App\Services\IdempotencyService;
 use App\Support\BranchAccess;
@@ -174,11 +175,15 @@ class OperationsController extends Controller
             }
         }
 
-        // Resolve vehicle_id from vehicle_reg or vehicle string if provided
+        // Resolve vehicle_id from vehicle_reg or vehicle string if provided (scoped to branch when supplied)
         if (!$r->has('vehicle_id')) {
             $vReg = $r->input('vehicle_reg') ?: $r->input('vehicle');
             if ($vReg) {
-                $veh = DB::table('vehicles')->where('registration_number', 'like', '%' . trim($vReg) . '%')->first();
+                $vehQuery = DB::table('vehicles')->where('registration_number', 'like', '%' . trim($vReg) . '%');
+                if ($r->filled('branch_id')) {
+                    $vehQuery->where('branch_id', (int) $r->input('branch_id'));
+                }
+                $veh = $vehQuery->first();
                 if ($veh) $r->merge(['vehicle_id' => $veh->id]);
             }
         }
@@ -224,6 +229,9 @@ class OperationsController extends Controller
         BranchAccess::ensure($r->user(), $data['branch_id']);
         if (! empty($data['trip_id'])) {
             abort_unless(Trip::findOrFail($data['trip_id'])->branch_id === (int) $data['branch_id'], 422, 'Trip belongs to another branch.');
+        }
+        if (! empty($data['vehicle_id'])) {
+            abort_unless(Vehicle::findOrFail($data['vehicle_id'])->branch_id === (int) $data['branch_id'], 422, 'Vehicle belongs to another branch.');
         }
 
         return response()->json($keys->run($r->user(), 'expenses.create', $data['idempotency_key'], $data, function () use ($r, $data) {
