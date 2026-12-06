@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Guarantor;
 use App\Models\InstallmentAccount;
 use App\Models\InstallmentPayment;
 use App\Models\InstallmentSchemeVersion;
@@ -32,7 +33,12 @@ class InstallmentService
             'installment_scheme_version_id' => $version->id, 'terms' => $terms, 'principal' => $calculation['principal'], 'interest' => $calculation['interest'], 'deposit' => Decimal::format($deposit)]);
         $account->schedules()->createMany($calculation['schedule']);
         if ($guarantorIds) {
-            $account->guarantors()->sync($guarantorIds);
+            $uniqueGuarantors = array_values(array_unique(array_map('intval', $guarantorIds)));
+            $validCount = Guarantor::whereIn('id', $uniqueGuarantors)
+                ->where('branch_id', $sale->branch_id)
+                ->count();
+            abort_unless($validCount === count($uniqueGuarantors), 422, 'Guarantor belongs to another branch.');
+            $account->guarantors()->sync($uniqueGuarantors);
         }
         DB::table('receivable_ledger')->insert(['installment_account_id' => $account->id, 'debit' => $calculation['total'], 'credit' => '0.00', 'type' => 'origination', 'created_at' => now()]);
 
