@@ -624,8 +624,12 @@ class LedgerService
 
         $entityLabel = 'All Registered & Installment Customers';
         if ($customerId !== null) {
-            $c = DB::table('customers')->where('id', $customerId)->first(['name', 'phone']);
-            $entityLabel = $c ? ($c->name . ($c->phone ? " ({$c->phone})" : '')) : "Customer #{$customerId}";
+            $c = DB::table('customers')
+                ->where('id', $customerId)
+                ->when($branchScope['ids'] !== null, fn ($q) => $q->whereIn('branch_id', $branchScope['ids'] ?: [-1]))
+                ->first(['name', 'phone']);
+            abort_if(! $c, 404, 'Customer not found or branch access denied.');
+            $entityLabel = $c->name . ($c->phone ? " ({$c->phone})" : '');
         }
 
         return [
@@ -887,8 +891,12 @@ class LedgerService
 
         $entityLabel = 'All Trade Suppliers';
         if ($supplierId !== null) {
-            $supName = DB::table('suppliers')->where('id', $supplierId)->value('name');
-            $entityLabel = $supName ?: "Supplier #{$supplierId}";
+            $supName = DB::table('suppliers')
+                ->where('id', $supplierId)
+                ->when($branchScope['ids'] !== null, fn ($q) => $q->whereIn('branch_id', $branchScope['ids'] ?: [-1]))
+                ->value('name');
+            abort_if(! $supName, 404, 'Supplier not found or branch access denied.');
+            $entityLabel = $supName;
         }
 
         return [
@@ -1121,8 +1129,12 @@ class LedgerService
             $labelParts[] = 'All Inventory SKUs';
         }
         if ($locationId !== null) {
-            $locName = DB::table('inventory_locations')->where('id', $locationId)->value('name');
-            $labelParts[] = $locName ?: "Location #{$locationId}";
+            $locName = DB::table('inventory_locations')
+                ->where('id', $locationId)
+                ->when($branchScope['ids'] !== null, fn ($q) => $q->whereIn('branch_id', $branchScope['ids'] ?: [-1]))
+                ->value('name');
+            abort_if(! $locName, 404, 'Location not found or branch access denied.');
+            $labelParts[] = $locName;
         }
 
         return [
@@ -1197,8 +1209,12 @@ class LedgerService
 
         $entityLabel = 'All Staff Wallets & Payroll';
         if ($staffId !== null) {
-            $st = DB::table('staff')->where('id', $staffId)->first(['name', 'code']);
-            $entityLabel = $st ? "{$st->name} ({$st->code})" : "Staff #{$staffId}";
+            $st = DB::table('staff')
+                ->where('id', $staffId)
+                ->when($branchScope['ids'] !== null, fn ($q) => $q->whereIn('branch_id', $branchScope['ids'] ?: [-1]))
+                ->first(['name', 'code']);
+            abort_if(! $st, 404, 'Staff member not found or branch access denied.');
+            $entityLabel = "{$st->name} ({$st->code})";
         }
 
         return [
