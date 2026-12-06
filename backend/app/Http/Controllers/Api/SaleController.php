@@ -4,10 +4,12 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\SaleRequest;
+use App\Models\Branch;
 use App\Models\Sale;
 use App\Services\SaleService;
 use App\Support\BranchAccess;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 
 class SaleController extends Controller
@@ -21,8 +23,21 @@ class SaleController extends Controller
         $query = BranchAccess::query(Sale::query(), $r->user())
             ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user']);
 
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
         if ($r->filled('trip_id')) {
             $query->where('trip_id', $r->integer('trip_id'));
+        }
+        if ($r->filled('search')) {
+            $term = '%'.trim((string) $r->query('search')).'%';
+            $query->where(function ($sub) use ($term) {
+                $sub->where('document_number', 'like', $term)
+                    ->orWhere('reference', 'like', $term)
+                    ->orWhereHas('customer', fn ($cq) => $cq->where('name', 'like', $term)->orWhere('phone', 'like', $term));
+            });
         }
 
         return $query->latest('id')->paginate($perPage);
@@ -40,5 +55,133 @@ class SaleController extends Controller
     public function store(SaleRequest $r, SaleService $service)
     {
         return response()->json($service->post($r->user(), $r->validated()), 201);
+    }
+
+    public function heldCarts(Request $r)
+    {
+        Gate::authorize('sales.view');
+        $branchId = $this->resolveHeldCartBranchId($r);
+        if (! $branchId) {
+            return response()->json(['data' => []]);
+        }
+
+        $raw = DB::table('system_settings')->where('key', $this->heldCartKey($branchId))->value('value');
+        $carts = $raw ? json_decode($raw, true) : [];
+
+        return response()->json(['data' => is_array($carts) ? $carts : []]);
+    }
+
+    public function storeHeldCart(Request $r)
+    {
+        Gate::authorize('sales.create');
+        $data = $r->validate([
+            'id' => 'required|string|max:64',
+            'note' => 'nullable|string|max:255',
+            'customer' => 'nullable|array',
+            'saleType' => 'required|in:cash,installment',
+            'cart' => 'required|array|min:1',
+            'subtotal' => 'required|numeric|min:0',
+            'orderDiscount' => 'required|numeric|min:0',
+            'tax' => 'required|numeric|min:0',
+            'total' => 'required|numeric|min:0',
+            'parkedAt' => 'required|string|max:64',
+            'branch_id' => 'nullable|integer|exists:branches,id',
+        ]);
+
+        $branchId = $this->resolveHeldCartBranchId($r, $data['branch_id'] ?? null);
+        abort_unless($branchId > 0, 422, 'Branch context is required to hold a POS sale.');
+
+        $entry = [
+            'id' => $data['id'],
+            'note' => $data['note'] ?? '',
+            'customer' => $data['customer'] ?? null,
+            'saleType' => $data['saleType'],
+            'cart' => $data['cart'],
+            'subtotal' => $data['subtotal'],
+            'orderDiscount' => $data['orderDiscount'],
+            'tax' => $data['tax'],
+            'total' => $data['total'],
+            'parkedAt' => $data['parkedAt'],
+            'held_by_user_id' => $r->user()->id,
+        ];
+
+        $key = $this->heldCartKey($branchId);
+        DB::transaction(function () use ($key, $entry) {
+            $row = DB::table('system_settings')->where('key', $key)->lockForUpdate()->first();
+            $existing = $row && $row->value ? json_decode($row->value, true) : [];
+            if (! is_array($existing)) {
+                $existing = [];
+            }
+            $filtered = array_values(array_filter($existing, fn ($item) => ($item['id'] ?? null) !== $entry['id']));
+            array_unshift($filtered, $entry);
+            $filtered = array_slice($filtered, 0, 50);
+
+            DB::table('system_settings')->updateOrInsert(
+                ['key' => $key],
+                [
+                    'value' => json_encode($filtered, JSON_THROW_ON_ERROR),
+                    'updated_at' => now(),
+                    'created_at' => $row?->created_at ?? now(),
+                ]
+            );
+        });
+
+        return response()->json(['data' => $entry], 201);
+    }
+
+    public function destroyHeldCart(Request $r, string $cartId)
+    {
+        Gate::authorize('sales.create');
+        $branchId = $this->resolveHeldCartBranchId($r);
+        if (! $branchId) {
+            return response()->json(['deleted' => false]);
+        }
+
+        $key = $this->heldCartKey($branchId);
+        DB::transaction(function () use ($key, $cartId) {
+            $row = DB::table('system_settings')->where('key', $key)->lockForUpdate()->first();
+            if (! $row || ! $row->value) {
+                return;
+            }
+            $existing = json_decode($row->value, true);
+            if (! is_array($existing)) {
+                return;
+            }
+            $filtered = array_values(array_filter($existing, fn ($item) => ($item['id'] ?? null) !== $cartId));
+            DB::table('system_settings')->where('key', $key)->update([
+                'value' => json_encode($filtered, JSON_THROW_ON_ERROR),
+                'updated_at' => now(),
+            ]);
+        });
+
+        return response()->json(['deleted' => true]);
+    }
+
+    private function heldCartKey(int $branchId): string
+    {
+        return "pos_held_carts_branch_{$branchId}";
+    }
+
+    private function resolveHeldCartBranchId(Request $r, ?int $explicitBranchId = null): int
+    {
+        $requested = $explicitBranchId ?: $r->integer('branch_id');
+        if ($requested > 0) {
+            BranchAccess::ensure($r->user(), $requested);
+
+            return $requested;
+        }
+
+        $userBranch = (int) ($r->user()->branches()->value('branches.id') ?? 0);
+        if ($userBranch > 0) {
+            BranchAccess::ensure($r->user(), $userBranch);
+
+            return $userBranch;
+        }
+
+        if ($r->user()->hasRole('Super Administrator')) {
+            return (int) (Branch::query()->value('id') ?? 0);
+        }
+
+        abort(403, 'Branch access denied.');
     }
 }
