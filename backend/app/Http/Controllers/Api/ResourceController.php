@@ -21,6 +21,19 @@ use Illuminate\Support\Facades\Gate;
 
 class ResourceController extends Controller
 {
+    private function canViewCustomerNic(Request $r): bool
+    {
+        $user = $r->user();
+
+        return $user && (
+            $user->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Credit Analyst'])
+            || $user->can('customers.view_identity_number')
+            || $user->can('customers.update')
+            || $user->can('installments.create')
+            || $user->can('installments.view')
+        );
+    }
+
     private function query(Request $r, string $resource, string $action)
     {
         [$model, $permission, $scoped] = Resources::definitions()[$resource];
@@ -104,7 +117,7 @@ class ResourceController extends Controller
         }
 
         $records = $query->orderBy('id')->paginate($r->integer('per_page', 25));
-        if ($resource === 'customers' && $r->boolean('with_nic')) {
+        if ($resource === 'customers' && $r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
             $records->getCollection()->each->makeVisible(['identity_number', 'guarantor_nic']);
         }
         if ($resource === 'products') {
@@ -128,7 +141,7 @@ class ResourceController extends Controller
     public function show(Request $r, string $resource, int $id)
     {
         $record = $this->query($r, $resource, 'view')->findOrFail($id);
-        if ($resource === 'customers' && $r->boolean('with_nic')) {
+        if ($resource === 'customers' && $r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
             $record->makeVisible(['identity_number', 'guarantor_nic']);
         }
         if ($resource === 'products') {
