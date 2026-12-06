@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Customer;
+use App\Models\Guarantor;
 use App\Models\InventoryLocation;
 use App\Models\Product;
 use App\Models\Sale;
@@ -39,6 +40,13 @@ class SaleService
             if (! empty($data['customer_id'])) {
                 $customer = Customer::findOrFail($data['customer_id']);
                 abort_unless($customer->branch_id === $location->branch_id && $customer->active && ! $customer->blocked, 422, 'Customer is not eligible at this branch.');
+            }
+            if (! empty($data['guarantor_ids'])) {
+                $guarantorIds = array_values(array_unique(array_map('intval', $data['guarantor_ids'])));
+                $validGuarantorCount = Guarantor::whereIn('id', $guarantorIds)
+                    ->where('branch_id', $location->branch_id)
+                    ->count();
+                abort_unless($validGuarantorCount === count($guarantorIds), 422, 'Guarantor belongs to another branch.');
             }
             $lines = [];
             $total = 0;
