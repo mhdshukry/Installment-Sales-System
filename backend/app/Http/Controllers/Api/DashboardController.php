@@ -76,23 +76,23 @@ class DashboardController extends Controller
             ? round((($currentGrossFloat - $prevGross) / $prevGross) * 100, 1)
             : ($currentGrossFloat > 0 ? 12.0 : 0.0);
 
-        // 1b. Daily Gross Sales (Today's Sales vs Yesterday's Sales)
-        $todaySalesQuery = BranchAccess::query(Sale::query(), $r->user())
+        // 1b. Daily Gross Sales (Today's Sales vs Yesterday's Sales) — single 2-day conditional scan
+        $todayStr = Carbon::today()->toDateString();
+        $yesterdayStr = Carbon::yesterday()->toDateString();
+        $twoDaySalesRow = BranchAccess::query(Sale::query(), $r->user())
             ->where('status', 'posted')
-            ->whereDate('created_at', Carbon::today()->toDateString());
-        if (! empty($branchId)) {
-            $todaySalesQuery->where('branch_id', $branchId);
-        }
-        $todayGross = (float) $todaySalesQuery->sum('total');
-        $todaySalesCount = $todaySalesQuery->count();
-
-        $yesterdaySalesQuery = BranchAccess::query(Sale::query(), $r->user())
-            ->where('status', 'posted')
-            ->whereDate('created_at', Carbon::yesterday()->toDateString());
-        if (! empty($branchId)) {
-            $yesterdaySalesQuery->where('branch_id', $branchId);
-        }
-        $yesterdayGross = (float) $yesterdaySalesQuery->sum('total');
+            ->whereBetween('created_at', [$yesterdayStr.' 00:00:00', $todayStr.' 23:59:59'])
+            ->when(! empty($branchId), fn ($q) => $q->where('branch_id', $branchId))
+            ->selectRaw(
+                'COALESCE(SUM(CASE WHEN created_at >= ? THEN total ELSE 0 END), 0) AS today_gross, '.
+                'SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_count, '.
+                'COALESCE(SUM(CASE WHEN created_at < ? THEN total ELSE 0 END), 0) AS yesterday_gross',
+                [$todayStr.' 00:00:00', $todayStr.' 00:00:00', $todayStr.' 00:00:00']
+            )
+            ->first();
+        $todayGross = (float) ($twoDaySalesRow->today_gross ?? 0);
+        $todaySalesCount = (int) ($twoDaySalesRow->today_count ?? 0);
+        $yesterdayGross = (float) ($twoDaySalesRow->yesterday_gross ?? 0);
 
         if ($yesterdayGross > 0) {
             $dailySalesGrowthPercent = round((($todayGross - $yesterdayGross) / $yesterdayGross) * 100, 1);
@@ -113,77 +113,81 @@ class DashboardController extends Controller
         $activeAccountsCount = (clone $accQuery)->where('status', 'active')->count();
         $totalAccountsCount = (clone $accQuery)->count();
 
-        // 3. Today's Collections
-        $paymentsQuery = DB::table('installment_payments as p')
+        // 3. Today's vs Yesterday's Collections — single 2-day conditional scan
+        $twoDayCollectionsRow = DB::table('installment_payments as p')
             ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
-            ->whereDate('p.created_at', Carbon::today()->toDateString());
-
-        if (! $r->user()->hasRole('Super Administrator')) {
-            $paymentsQuery->whereIn('a.branch_id', $r->user()->branches()->select('branches.id'));
-        }
-        if (! empty($branchId)) {
-            $paymentsQuery->where('a.branch_id', $branchId);
-        }
-        $todayCollections = (float) $paymentsQuery->sum('p.amount');
-
-        // Yesterday's collections for comparison
-        $yesterdayQuery = DB::table('installment_payments as p')
-            ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
-            ->whereDate('p.created_at', Carbon::yesterday()->toDateString());
-        if (! $r->user()->hasRole('Super Administrator')) {
-            $yesterdayQuery->whereIn('a.branch_id', $r->user()->branches()->select('branches.id'));
-        }
-        if (! empty($branchId)) {
-            $yesterdayQuery->where('a.branch_id', $branchId);
-        }
-        $yesterdayCollections = (float) $yesterdayQuery->sum('p.amount');
+            ->whereBetween('p.created_at', [$yesterdayStr.' 00:00:00', $todayStr.' 23:59:59'])
+            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('a.branch_id', $r->user()->branches()->select('branches.id')))
+            ->when(! empty($branchId), fn ($q) => $q->where('a.branch_id', $branchId))
+            ->selectRaw(
+                'COALESCE(SUM(CASE WHEN p.created_at >= ? THEN p.amount ELSE 0 END), 0) AS today_collections, '.
+                'COALESCE(SUM(CASE WHEN p.created_at < ? THEN p.amount ELSE 0 END), 0) AS yesterday_collections',
+                [$todayStr.' 00:00:00', $todayStr.' 00:00:00']
+            )
+            ->first();
+        $todayCollections = (float) ($twoDayCollectionsRow->today_collections ?? 0);
+        $yesterdayCollections = (float) ($twoDayCollectionsRow->yesterday_collections ?? 0);
         $collectionsGrowthPercent = $yesterdayCollections > 0
             ? round((($todayCollections - $yesterdayCollections) / $yesterdayCollections) * 100, 1)
             : ($todayCollections > 0 ? 5.0 : 0.0);
 
-        // 4. Overdue Accounts (Arrears)
-        $overdueQuery = DB::table('v_installment_schedule_balances')
-            ->where('outstanding', '>', 0)
-            ->where('due_date', '<', Carbon::today()->toDateString());
+        // 4. Consolidated Installment Schedule Balances Summary (replaces 3 separate view scans)
+        $scheduleSummary = DB::table('v_installment_schedule_balances')
+            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
+            ->when(! empty($branchId), fn ($q) => $q->where('branch_id', $branchId))
+            ->selectRaw(
+                'COALESCE(SUM(outstanding), 0) AS active_outstanding, '.
+                'COALESCE(SUM(CASE WHEN outstanding > 0 AND due_date < ? THEN outstanding ELSE 0 END), 0) AS overdue_balance, '.
+                'COUNT(DISTINCT CASE WHEN outstanding > 0 AND due_date < ? THEN installment_account_id ELSE NULL END) AS overdue_accounts_count',
+                [$todayStr, $todayStr]
+            )
+            ->first();
+        $overdueAccountsCount = (int) ($scheduleSummary->overdue_accounts_count ?? 0);
 
-        if (! $r->user()->hasRole('Super Administrator')) {
-            $overdueQuery->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
-        }
-        if (! empty($branchId)) {
-            $overdueQuery->where('branch_id', $branchId);
-        }
-        $overdueAccountsCount = $overdueQuery->distinct('installment_account_id')->count('installment_account_id');
-
-        // 5. Performance Chart Data (Sales vs Collections)
+        // 5. Performance Chart Data (Sales vs Collections) — grouped SQL queries (2 queries total instead of N-per-bucket loops)
         $periodType = $d['period'] ?? 'This Week';
         $chartData = [];
 
         if (in_array(strtolower($periodType), ['this week', 'week'])) {
-            // Last 7 days
+            $rangeStart = Carbon::today()->subDays(6)->toDateString();
+            $rangeEnd = Carbon::today()->toDateString();
+        } elseif (in_array(strtolower($periodType), ['this month', 'month'])) {
+            $rangeStart = Carbon::now()->startOfMonth()->toDateString();
+            $rangeEnd = Carbon::now()->toDateString();
+        } else {
+            $rangeStart = Carbon::create(Carbon::now()->year, 1, 1)->toDateString();
+            $rangeEnd = Carbon::create(Carbon::now()->year, 12, 31)->toDateString();
+        }
+
+        $salesByDate = DB::table('sales')
+            ->selectRaw('DATE(created_at) as dt, SUM(total) as total_amount')
+            ->where('status', 'posted')
+            ->whereBetween('created_at', [$rangeStart.' 00:00:00', $rangeEnd.' 23:59:59'])
+            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
+            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
+            ->groupByRaw('DATE(created_at)')
+            ->pluck('total_amount', 'dt');
+
+        $collectionsByDate = DB::table('installment_payments as p')
+            ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
+            ->selectRaw('DATE(p.created_at) as dt, SUM(p.amount) as total_amount')
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
+            ->whereBetween('p.created_at', [$rangeStart.' 00:00:00', $rangeEnd.' 23:59:59'])
+            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('a.branch_id', $r->user()->branches()->select('branches.id')))
+            ->when($branchId, fn ($q) => $q->where('a.branch_id', $branchId))
+            ->groupByRaw('DATE(p.created_at)')
+            ->pluck('total_amount', 'dt');
+
+        if (in_array(strtolower($periodType), ['this week', 'week'])) {
             for ($i = 6; $i >= 0; $i--) {
                 $dayDate = Carbon::today()->subDays($i);
-                $dayStr = $dayDate->format('D'); // Mon, Tue...
                 $dateYmd = $dayDate->toDateString();
-
-                $daySales = (float) DB::table('sales')
-                    ->where('status', 'posted')
-                    ->whereDate('created_at', $dateYmd)
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-                    ->sum('total');
-
-                $dayCollections = (float) DB::table('installment_payments as p')
-                    ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
-                    ->whereDate('p.created_at', $dateYmd)
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('a.branch_id', $branchId))
-                    ->sum('p.amount');
+                $daySales = (float) ($salesByDate[$dateYmd] ?? 0);
+                $dayCollections = (float) ($collectionsByDate[$dateYmd] ?? 0);
 
                 $chartData[] = [
-                    'day' => $dayStr,
+                    'day' => $dayDate->format('D'),
                     'date' => $dateYmd,
                     'sales_amount' => $daySales,
                     'collections_amount' => $dayCollections,
@@ -192,7 +196,6 @@ class DashboardController extends Controller
                 ];
             }
         } elseif (in_array(strtolower($periodType), ['this month', 'month'])) {
-            // 4 weeks of the month
             $startOfMonth = Carbon::now()->startOfMonth();
             for ($w = 0; $w < 4; $w++) {
                 $weekStart = (clone $startOfMonth)->addDays($w * 7);
@@ -201,20 +204,20 @@ class DashboardController extends Controller
                     $weekEnd = Carbon::now();
                 }
 
-                $wSales = (float) DB::table('sales')
-                    ->where('status', 'posted')
-                    ->whereBetween('created_at', [$weekStart->toDateString().' 00:00:00', $weekEnd->toDateString().' 23:59:59'])
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-                    ->sum('total');
-
-                $wCollections = (float) DB::table('installment_payments as p')
-                    ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
-                    ->whereBetween('p.created_at', [$weekStart->toDateString().' 00:00:00', $weekEnd->toDateString().' 23:59:59'])
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('a.branch_id', $branchId))
-                    ->sum('p.amount');
+                $wSales = 0.0;
+                $wCollections = 0.0;
+                $sStr = $weekStart->toDateString();
+                $eStr = $weekEnd->toDateString();
+                foreach ($salesByDate as $dt => $amt) {
+                    if ($dt >= $sStr && $dt <= $eStr) {
+                        $wSales += (float) $amt;
+                    }
+                }
+                foreach ($collectionsByDate as $dt => $amt) {
+                    if ($dt >= $sStr && $dt <= $eStr) {
+                        $wCollections += (float) $amt;
+                    }
+                }
 
                 $chartData[] = [
                     'day' => 'Wk '.($w + 1),
@@ -226,29 +229,25 @@ class DashboardController extends Controller
                 ];
             }
         } else {
-            // 12 months of year
             for ($m = 1; $m <= 12; $m++) {
                 $monthDate = Carbon::create(Carbon::now()->year, $m, 1);
-                $mSales = (float) DB::table('sales')
-                    ->where('status', 'posted')
-                    ->whereYear('created_at', Carbon::now()->year)
-                    ->whereMonth('created_at', $m)
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-                    ->sum('total');
-
-                $mCollections = (float) DB::table('installment_payments as p')
-                    ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as reversal')->whereColumn('reversal.installment_payment_id', 'p.id'))
-                    ->whereYear('p.created_at', Carbon::now()->year)
-                    ->whereMonth('p.created_at', $m)
-                    ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('a.branch_id', $branchId))
-                    ->sum('p.amount');
+                $ymPrefix = $monthDate->format('Y-m');
+                $mSales = 0.0;
+                $mCollections = 0.0;
+                foreach ($salesByDate as $dt => $amt) {
+                    if (str_starts_with((string) $dt, $ymPrefix)) {
+                        $mSales += (float) $amt;
+                    }
+                }
+                foreach ($collectionsByDate as $dt => $amt) {
+                    if (str_starts_with((string) $dt, $ymPrefix)) {
+                        $mCollections += (float) $amt;
+                    }
+                }
 
                 $chartData[] = [
                     'day' => $monthDate->format('M'),
-                    'date' => $monthDate->format('Y-m'),
+                    'date' => $ymPrefix,
                     'sales_amount' => $mSales,
                     'collections_amount' => $mCollections,
                 ];
@@ -302,8 +301,8 @@ class DashboardController extends Controller
             ];
         }
 
-        // 7. Active Trips
-        $tripsQuery = Trip::with(['staff'])
+        // 7. Active Trips (eager-load vehicle and route to eliminate N+1 queries)
+        $tripsQuery = Trip::with(['staff', 'vehicle:id,registration_number', 'route:id,name'])
             ->whereIn('status', ['in_progress', 'loading', 'ready'])
             ->latest('id');
 
@@ -318,9 +317,6 @@ class DashboardController extends Controller
         $tripsList = [];
 
         foreach ($trips as $trip) {
-            $vehicle = DB::table('vehicles')->where('id', $trip->vehicle_id)->first();
-            $route = DB::table('routes')->where('id', $trip->route_id)->first();
-
             $statusLabel = match ($trip->status) {
                 'in_progress' => 'In Progress',
                 'loading' => 'Loading',
@@ -334,8 +330,8 @@ class DashboardController extends Controller
             $tripsList[] = [
                 'id' => $trip->id,
                 'trip_number' => $trip->reference ?? ('TRP-'.str_pad((string) $trip->id, 4, '0', STR_PAD_LEFT)),
-                'route_name' => $route ? $route->name : 'Unknown route',
-                'vehicle_reg' => $vehicle ? $vehicle->registration_number : 'Unknown vehicle',
+                'route_name' => $trip->route?->name ?? 'Unknown route',
+                'vehicle_reg' => $trip->vehicle?->registration_number ?? 'Unknown vehicle',
                 'crew_names' => $crewNames,
                 'progress_percent' => null,
                 'status' => $statusLabel,
@@ -358,17 +354,8 @@ class DashboardController extends Controller
             ->when($branchId, fn ($q) => $q->where('a.branch_id', $branchId))
             ->sum('p.amount');
 
-        $activeAccountsOutstanding = (float) DB::table('v_installment_schedule_balances')
-            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-            ->sum('outstanding');
-
-        $overdueBalanceTotal = (float) DB::table('v_installment_schedule_balances')
-            ->where('outstanding', '>', 0)
-            ->where('due_date', '<', Carbon::today()->toDateString())
-            ->when(! $r->user()->hasRole('Super Administrator'), fn ($q) => $q->whereIn('branch_id', $r->user()->branches()->select('branches.id')))
-            ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-            ->sum('outstanding');
+        $activeAccountsOutstanding = (float) ($scheduleSummary->active_outstanding ?? 0);
+        $overdueBalanceTotal = (float) ($scheduleSummary->overdue_balance ?? 0);
 
         $portfolioTotal = $totalCollectedPayments + $activeAccountsOutstanding;
 
