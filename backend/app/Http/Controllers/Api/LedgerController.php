@@ -50,6 +50,7 @@ class LedgerController extends Controller
     public function csv(Request $request, string $type): Response
     {
         Gate::authorize('reports.view');
+        Gate::authorize('reports.export');
 
         $filters = $request->only([
             'start_date',
