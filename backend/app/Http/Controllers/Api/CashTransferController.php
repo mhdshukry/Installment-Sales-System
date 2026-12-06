@@ -16,8 +16,7 @@ class CashTransferController extends Controller
         abort_unless(
             $request->user()->can('finance.view') ||
             $request->user()->can('sales.view') ||
-            $request->user()->can('sales.create') ||
-            $request->user()->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Cashier']),
+            $request->user()->can('sales.create'),
             403,
             'This action is unauthorized.'
         );
@@ -67,8 +66,7 @@ class CashTransferController extends Controller
     {
         abort_unless(
             $request->user()->can('finance.manage') ||
-            $request->user()->can('sales.create') ||
-            $request->user()->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Cashier']),
+            $request->user()->can('sales.create'),
             403,
             'This action is unauthorized.'
         );
@@ -102,8 +100,7 @@ class CashTransferController extends Controller
     {
         abort_unless(
             $request->user()->can('finance.manage') ||
-            $request->user()->can('sales.create') ||
-            $request->user()->hasAnyRole(['Super Administrator', 'Company Administrator', 'Branch Manager', 'Cashier']),
+            $request->user()->can('sales.create'),
             403,
             'This action is unauthorized.'
         );
@@ -111,45 +108,49 @@ class CashTransferController extends Controller
             'actual_cash' => 'required|numeric|min:0|max:999999999.99',
             'closing_notes' => 'nullable|string|max:2000',
         ]);
-        $shift = $this->shiftQuery($request)->where('id', $id)->lockForUpdate()->first();
-        abort_unless($shift, 404, 'Cash shift not found.');
-        abort_unless($shift->status === 'open', 409, 'Cash shift is already closed.');
-        $cashSales = DB::table('sale_payments as p')->join('sales as s', 's.id', '=', 'p.sale_id')
-            ->where('s.branch_id', $shift->branch_id)->where('s.status', 'posted')->where('p.method', 'cash')
-            ->whereBetween('p.created_at', [$shift->opened_at, now()])->sum('p.amount');
 
-        $installmentDeposits = DB::table('installment_payments as p')
-            ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
-            ->where('a.branch_id', $shift->branch_id)->where('p.method', 'cash')
-            ->whereBetween('p.created_at', [$shift->opened_at, now()])->sum('p.amount');
+        return DB::transaction(function () use ($request, $id, $data) {
+            $shift = $this->shiftQuery($request)->where('id', $id)->lockForUpdate()->first();
+            abort_unless($shift, 404, 'Cash shift not found.');
+            abort_unless($shift->status === 'open', 409, 'Cash shift is already closed.');
+            $closedAt = now();
+            $cashSales = DB::table('sale_payments as p')->join('sales as s', 's.id', '=', 'p.sale_id')
+                ->where('s.branch_id', $shift->branch_id)->where('s.status', 'posted')->where('p.method', 'cash')
+                ->whereBetween('p.created_at', [$shift->opened_at, $closedAt])->sum('p.amount');
 
-        $cashTransfersOut = DB::table('cash_transfers')
-            ->where('branch_id', $shift->branch_id)
-            ->where('source_type', 'showroom_till')
-            ->where('status', 'approved')
-            ->whereBetween('created_at', [$shift->opened_at, now()])->sum('amount');
+            $installmentDeposits = DB::table('installment_payments as p')
+                ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
+                ->where('a.branch_id', $shift->branch_id)->where('p.method', 'cash')
+                ->whereBetween('p.created_at', [$shift->opened_at, $closedAt])->sum('p.amount');
 
-        $expensesPaid = DB::table('expenses')
-            ->where('branch_id', $shift->branch_id)
-            ->where('method', 'cash')
-            ->where('status', 'approved')
-            ->whereBetween('created_at', [$shift->opened_at, now()])->sum('amount');
+            $cashTransfersOut = DB::table('cash_transfers')
+                ->where('branch_id', $shift->branch_id)
+                ->where('source_type', 'showroom_till')
+                ->where('status', 'approved')
+                ->whereBetween('created_at', [$shift->opened_at, $closedAt])->sum('amount');
 
-        $expected = (float) $shift->opening_float + (float) $cashSales + (float) $installmentDeposits - (float) $cashTransfersOut - (float) $expensesPaid;
+            $expensesPaid = DB::table('expenses')
+                ->where('branch_id', $shift->branch_id)
+                ->where('method', 'cash')
+                ->where('status', 'approved')
+                ->whereBetween('created_at', [$shift->opened_at, $closedAt])->sum('amount');
 
-        DB::table('cash_shifts')->where('id', $id)->update([
-            'cash_sales' => $cashSales,
-            'installment_deposits' => $installmentDeposits,
-            'expected_cash' => $expected,
-            'actual_cash' => $data['actual_cash'],
-            'variance' => (float) $data['actual_cash'] - $expected,
-            'status' => 'closed',
-            'closed_by' => $request->user()->id,
-            'closed_at' => now(),
-            'closing_notes' => $data['closing_notes'] ?? null,
-            'updated_at' => now(),
-        ]);
-        return response()->json(DB::table('cash_shifts')->find($id));
+            $expected = (float) $shift->opening_float + (float) $cashSales + (float) $installmentDeposits - (float) $cashTransfersOut - (float) $expensesPaid;
+
+            DB::table('cash_shifts')->where('id', $id)->update([
+                'cash_sales' => $cashSales,
+                'installment_deposits' => $installmentDeposits,
+                'expected_cash' => $expected,
+                'actual_cash' => $data['actual_cash'],
+                'variance' => (float) $data['actual_cash'] - $expected,
+                'status' => 'closed',
+                'closed_by' => $request->user()->id,
+                'closed_at' => $closedAt,
+                'closing_notes' => $data['closing_notes'] ?? null,
+                'updated_at' => $closedAt,
+            ]);
+            return response()->json(DB::table('cash_shifts')->find($id));
+        });
     }
 
     private function shiftQuery(Request $request)
@@ -165,6 +166,11 @@ class CashTransferController extends Controller
         Gate::authorize('finance.view');
         $query = $this->scopedQuery($request)->orderBy('id', 'desc');
 
+        if ($request->filled('branch_id')) {
+            $bId = $request->integer('branch_id');
+            BranchAccess::ensure($request->user(), $bId);
+            $query->where('branch_id', $bId);
+        }
         if ($request->filled('status')) {
             $query->where('status', $request->status);
         }
@@ -195,14 +201,29 @@ class CashTransferController extends Controller
             'type' => 'required|in:cashier_banking,cashier_branch_transfer,rep_trip_cashier_handover,rep_trip_bank_deposit',
             'source_type' => 'required|in:showroom_till,sales_rep_trip',
             'source_name' => 'required|string|max:255',
-            'trip_id' => 'nullable|integer',
+            'trip_id' => 'nullable|integer|exists:trips,id',
             'trip_number' => 'nullable|string|max:50',
             'destination_type' => 'required|in:bank_account,branch_vault,showroom_cashier',
             'destination_bank_id' => 'nullable|integer|exists:bank_accounts,id',
             'destination_name' => 'required|string|max:255',
             'amount' => 'required|numeric|gt:0',
             'reference_number' => 'required|string|max:100',
-            'slip_url' => ['nullable', 'url:http,https'],
+            'slip_url' => [
+                'nullable',
+                'string',
+                'max:2000000',
+                function (string $attribute, mixed $value, \Closure $fail) {
+                    if ($value === null || $value === '') {
+                        return;
+                    }
+                    $str = (string) $value;
+                    $isHttp = filter_var($str, FILTER_VALIDATE_URL) !== false && preg_match('#^https?://#i', $str) === 1;
+                    $isSafeDataUri = preg_match('#^data:(image/(png|jpe?g|webp|gif)|application/pdf);base64,[A-Za-z0-9+/=]+$#i', $str) === 1;
+                    if (! $isHttp && ! $isSafeDataUri) {
+                        $fail('The slip attachment must be a valid HTTP/HTTPS URL or an uploaded PNG/JPEG/WEBP/PDF data URI.');
+                    }
+                },
+            ],
             'slip_name' => 'nullable|string|max:255',
             'slip_size' => 'nullable|string|max:50',
             'denominations' => 'nullable|array',
@@ -212,6 +233,10 @@ class CashTransferController extends Controller
         $branchId = $data['branch_id'] ?? $request->user()->branches()->value('branches.id');
         abort_unless($branchId, 422, 'A branch is required for a cash transfer.');
         BranchAccess::ensure($request->user(), (int) $branchId);
+        if (! empty($data['trip_id'])) {
+            $tripBranchId = (int) DB::table('trips')->where('id', (int) $data['trip_id'])->value('branch_id');
+            abort_unless($tripBranchId === (int) $branchId, 422, 'Trip belongs to another branch.');
+        }
         if (! empty($data['destination_bank_id'])) {
             $this->scopedBankAccount($request, (int) $data['destination_bank_id']);
         }
@@ -264,6 +289,13 @@ class CashTransferController extends Controller
         abort_unless($transfer->status === 'pending_approval', 422, 'Only pending transfers can be approved.');
 
         $approver = $request->user()?->name ?? 'Authenticated User';
+        abort_if(
+            ! $request->user()->hasAnyRole(['Super Administrator', 'Company Administrator']) &&
+            $transfer->submitted_by &&
+            strcasecmp(trim((string) $transfer->submitted_by), trim($approver)) === 0,
+            403,
+            'Maker-checker policy requires a different officer to approve this cash transfer.'
+        );
 
         DB::transaction(function () use ($request, $transfer, $approver) {
             // If it deposits to bank account, credit the bank account balance and record bank transaction
@@ -332,6 +364,11 @@ class CashTransferController extends Controller
         $branchIds = $request->user()->hasRole('Super Administrator')
             ? null
             : $request->user()->branches()->select('branches.id');
+        if ($request->filled('branch_id')) {
+            $bId = $request->integer('branch_id');
+            BranchAccess::ensure($request->user(), $bId);
+            $branchIds = [$bId];
+        }
         $scope = static function ($query, $branchIds, string $col = 'branch_id') {
             return $branchIds ? $query->whereIn($col, $branchIds) : $query;
         };
@@ -388,8 +425,14 @@ class CashTransferController extends Controller
             $branchIds
         )->count();
 
+        // Approved cash expenses & direct cash deposits paid out from till
+        $cashExpensesOut = (float) $scope(
+            DB::table('expenses')->where('method', 'cash')->where('status', 'approved'),
+            $branchIds
+        )->sum('amount');
+
         // Total cash currently in showroom cashier hand
-        $currentCashInHand = $openingFloat + $cashSales + $installmentCash + $repHandoverCash - $bankDepositsOut - $branchTransfersOut;
+        $currentCashInHand = $openingFloat + $cashSales + $installmentCash + $repHandoverCash - $bankDepositsOut - $branchTransfersOut - $cashExpensesOut;
 
         // Build chronological showroom drawer ledger entries from real DB records
         $rawEntries = collect();
@@ -526,6 +569,35 @@ class CashTransferController extends Controller
                 'actor' => $tr->submitted_by ?: 'Cashier',
                 'status_label' => $isApproved ? ($isHandover ? 'Verified at Desk' : 'Approved & Posted') : 'Pending Sign-off',
                 'status_tone' => $isApproved ? 'emerald' : 'amber',
+            ]);
+        }
+
+        $expenseRows = $scope(
+            DB::table('expenses as e')
+                ->leftJoin('expense_categories as ec', 'ec.id', '=', 'e.expense_category_id')
+                ->leftJoin('users as u', 'u.id', '=', 'e.created_by')
+                ->where('e.method', 'cash')
+                ->where('e.status', 'approved')
+                ->select('e.id', 'e.reference', 'e.amount', 'e.description', 'e.expense_date', 'e.created_at', 'ec.name as category_name', 'u.name as creator_name')
+                ->orderByDesc('e.created_at')
+                ->limit(50),
+            $branchIds,
+            'e.branch_id'
+        )->get();
+
+        foreach ($expenseRows as $er) {
+            $rawEntries->push([
+                'id' => 'exp-' . $er->id,
+                'occurred_at' => (string) ($er->created_at ?: ($er->expense_date . ' 00:00:00')),
+                'reference' => (string) ($er->reference ?: 'EXP-' . $er->id),
+                'title' => 'Approved Till Cash Expense',
+                'subtitle' => ($er->category_name ?: 'Expense') . ' — ' . ($er->description ?: 'Operating disbursement'),
+                'inflow' => 0.0,
+                'outflow' => (float) $er->amount,
+                'affects_balance' => true,
+                'actor' => $er->creator_name ?: 'Staff',
+                'status_label' => 'Approved Expense',
+                'status_tone' => 'neutral',
             ]);
         }
 
