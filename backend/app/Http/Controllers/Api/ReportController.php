@@ -14,12 +14,28 @@ class ReportController extends Controller
     private function reportFilters(Request $r): array
     {
         Gate::authorize('reports.view');
-        return $r->validate([
+        $data = $r->validate([
             'branch_id' => 'nullable|integer|exists:branches,id',
             'from' => 'nullable|date_format:Y-m-d',
             'to' => 'nullable|date_format:Y-m-d|after_or_equal:from',
             'sales_method' => 'nullable|string',
         ]);
+        if (! empty($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
+
+        return $data;
+    }
+
+    private function canViewCost(Request $r): bool
+    {
+        $user = $r->user();
+
+        return $user && (
+            $user->hasRole('Super Administrator')
+            || $user->can('products.view_cost')
+            || $user->can('inventory.view_cost')
+        );
     }
 
     private function applySalesMethodFilter($query, ?string $method, string $salesTableAlias = 's')
@@ -399,7 +415,8 @@ class ReportController extends Controller
             ? DB::table('installment_accounts')->whereIn('sale_id', $saleIds)->pluck('sale_id')->all()
             : [];
 
-        $mapped = collect($items->items())->map(function ($item) use ($payments, $installmentSaleIds) {
+        $canViewCost = $this->canViewCost($r);
+        $mapped = collect($items->items())->map(function ($item) use ($payments, $installmentSaleIds, $canViewCost) {
             $salePays = $payments->get($item->sale_id, collect());
             $primaryMethod = $salePays->first()?->method ?? 'Cash';
             $isInstallment = in_array($item->sale_id, $installmentSaleIds) || $primaryMethod === 'installment';
@@ -446,12 +463,12 @@ class ReportController extends Controller
                 'product_name' => $item->product_name,
                 'category' => $item->category ?: 'General Goods',
                 'qty' => $qty,
-                'unit_cost' => $unitCost,
+                'unit_cost' => $canViewCost ? $unitCost : null,
                 'unit_price' => $unitPrice,
                 'discount' => round($lineDiscount, 2),
                 'line_total' => $lineTotal,
-                'gross_profit' => $grossProfit,
-                'margin_percent' => $margin,
+                'gross_profit' => $canViewCost ? $grossProfit : null,
+                'margin_percent' => $canViewCost ? $margin : null,
                 'payment_method' => $methodFormatted,
                 'operator' => $item->operator ?: 'Cashier',
             ];
@@ -637,7 +654,8 @@ class ReportController extends Controller
             ->get()
             ->keyBy('product_id');
 
-        $rows = $products->map(function ($p) use ($salesStats, $stockStats) {
+        $canViewCost = $this->canViewCost($r);
+        $rows = $products->map(function ($p) use ($salesStats, $stockStats, $canViewCost) {
             $sale = $salesStats->get($p->id);
             $stock = $stockStats->get($p->id);
 
@@ -657,13 +675,13 @@ class ReportController extends Controller
                 'brand' => $p->brand ?: 'Standard',
                 'stock' => (float) ($stock->stock_qty ?? 0),
                 'units_sold' => $unitsSold,
-                'unit_cost' => $unitCost,
+                'unit_cost' => $canViewCost ? $unitCost : null,
                 'unit_price' => $unitPrice,
                 'total_revenue' => $totalRev,
-                'total_cost' => $totalCost,
-                'gross_profit' => $grossProfit,
-                'margin_percent' => $margin,
-                'tier' => $margin > 25 ? 'High Margin (A)' : ($margin > 15 ? 'Standard (B)' : 'Volume Driver (C)'),
+                'total_cost' => $canViewCost ? $totalCost : null,
+                'gross_profit' => $canViewCost ? $grossProfit : null,
+                'margin_percent' => $canViewCost ? $margin : null,
+                'tier' => $canViewCost ? ($margin > 25 ? 'High Margin (A)' : ($margin > 15 ? 'Standard (B)' : 'Volume Driver (C)')) : null,
             ];
         });
 
@@ -673,6 +691,7 @@ class ReportController extends Controller
     public function vehicleLoadingUnloading(Request $r)
     {
         Gate::authorize('reports.view');
+        $canViewCost = $this->canViewCost($r);
         $data = $r->validate([
             'branch_id' => 'nullable|integer|exists:branches,id',
             'date' => 'nullable|date_format:Y-m-d',
@@ -682,6 +701,9 @@ class ReportController extends Controller
             'vehicle_id' => 'nullable|integer|exists:vehicles,id',
             'sales_method' => 'nullable|string',
         ]);
+        if (! empty($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
 
         $fromDate = $data['from'] ?? $data['date'] ?? now()->toDateString();
         $toDate = $data['to'] ?? $data['date'] ?? now()->toDateString();
@@ -780,7 +802,7 @@ class ReportController extends Controller
                     'ml.tracking'
                 )
                 ->get()
-                ->map(function ($row) {
+                ->map(function ($row) use ($canViewCost) {
                     $qty = (float) $row->loaded_qty;
                     $cost = (float) $row->unit_cost;
                     $price = (float) $row->unit_price;
@@ -794,9 +816,9 @@ class ReportController extends Controller
                         'sku' => $row->sku,
                         'category' => $row->category ?: 'General Goods',
                         'loaded_qty' => $qty,
-                        'unit_cost' => $cost,
+                        'unit_cost' => $canViewCost ? $cost : null,
                         'unit_price' => $price,
-                        'total_cost' => $qty * $cost,
+                        'total_cost' => $canViewCost ? ($qty * $cost) : null,
                         'total_value' => $qty * $price,
                         'tracking' => $row->tracking ? json_decode($row->tracking, true) : null,
                     ];
@@ -921,7 +943,7 @@ class ReportController extends Controller
                     'p.cash_price as unit_price'
                 )
                 ->get()
-                ->map(function ($row) {
+                ->map(function ($row) use ($canViewCost) {
                     $exp = (float) $row->expected;
                     $cnt = (float) $row->counted;
                     $dmg = (float) $row->damaged;
@@ -940,7 +962,7 @@ class ReportController extends Controller
                         'counted_qty' => $cnt,
                         'damaged_qty' => $dmg,
                         'variance_qty' => $diff,
-                        'unit_cost' => (float) $row->unit_cost,
+                        'unit_cost' => $canViewCost ? (float) $row->unit_cost : null,
                         'reason' => $row->reason ?: '—',
                         'status' => $diff === 0.0 && $dmg === 0.0 ? 'Matched Clean' : ($dmg > 0 ? 'Damaged Reported' : ($diff < 0 ? 'Shortage / Missing' : 'Excess Count')),
                     ];
@@ -978,7 +1000,7 @@ class ReportController extends Controller
                     'u_appr.name as approver_name'
                 )
                 ->get()
-                ->map(function ($row) {
+                ->map(function ($row) use ($canViewCost) {
                     $missing = (float) $row->missing;
                     $damaged = (float) $row->damaged;
                     $cost = (float) ($row->unit_cost ?? 0);
@@ -994,8 +1016,8 @@ class ReportController extends Controller
                         'missing_qty' => $missing,
                         'excess_qty' => (float) $row->excess,
                         'damaged_qty' => $damaged,
-                        'unit_cost' => $cost,
-                        'total_loss_value' => $totalLoss,
+                        'unit_cost' => $canViewCost ? $cost : null,
+                        'total_loss_value' => $canViewCost ? $totalLoss : null,
                         'reason' => $row->reason ?: 'Transit variance',
                         'investigation' => $row->investigation ?: 'Pending supervisor audit',
                         'status' => $row->status,
@@ -1013,7 +1035,7 @@ class ReportController extends Controller
         $totalUnloadedUnits = $unloadingItems->sum('counted_qty');
         $totalDamagedUnits = $discrepancies->sum('damaged_qty') + $unloadingItems->sum('damaged_qty');
         $totalMissingUnits = $discrepancies->sum('missing_qty');
-        $totalLossValue = $discrepancies->sum('total_loss_value');
+        $totalLossValue = $canViewCost ? $discrepancies->sum('total_loss_value') : null;
         $totalCashCollected = $mappedSales->where('payment_method', 'Cash')->sum('line_total');
 
         return response()->json([
@@ -1048,6 +1070,7 @@ class ReportController extends Controller
     public function vehicleSales(Request $r)
     {
         Gate::authorize('reports.view');
+        $canViewCost = $this->canViewCost($r);
         $data = $r->validate([
             'branch_id' => 'nullable|integer|exists:branches,id',
             'vehicle_id' => 'nullable|integer|exists:vehicles,id',
@@ -1057,6 +1080,9 @@ class ReportController extends Controller
             'search' => 'nullable|string|max:120',
             'per_page' => 'sometimes|integer|min:1|max:500',
         ]);
+        if (! empty($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
 
         $perPage = (int) ($data['per_page'] ?? 100);
         $salesMethod = $data['sales_method'] ?? 'all';
@@ -1190,7 +1216,7 @@ class ReportController extends Controller
                 ->keyBy('sale_id')
             : collect();
 
-        $enrichedSales = $matchingSales->map(function ($s) use ($itemsBySale, $paymentsBySale, $installmentsBySale) {
+        $enrichedSales = $matchingSales->map(function ($s) use ($itemsBySale, $paymentsBySale, $installmentsBySale, $canViewCost) {
             $saleItems = $itemsBySale->get($s->id, collect());
             $salePayments = $paymentsBySale->get($s->id, collect());
             $instAcc = $installmentsBySale->get($s->id);
@@ -1246,14 +1272,14 @@ class ReportController extends Controller
                 'items_count' => $saleItems->count(),
                 'units_sold' => $unitsSold,
                 'items_summary' => $itemsSummary ?: 'General Stock',
-                'cost_total' => round($costTotal, 2),
+                'cost_total' => $canViewCost ? round($costTotal, 2) : null,
                 'tax_total' => round($taxTotal, 2),
                 'net_revenue' => round($netRevenue, 2),
                 'total_amount' => round($totalAmount, 2),
                 'deposit_paid' => round($depositPaid, 2),
                 'financed_principal' => round($financedPrincipal, 2),
-                'gross_profit' => round($grossProfit, 2),
-                'margin_percent' => $marginPercent,
+                'gross_profit' => $canViewCost ? round($grossProfit, 2) : null,
+                'margin_percent' => $canViewCost ? $marginPercent : null,
                 'operator' => $s->operator ?: 'Field Officer',
             ];
         });
@@ -1267,20 +1293,20 @@ class ReportController extends Controller
         $netRevenueTotal = (float) $enrichedSales->sum('net_revenue');
         $directRevenue = (float) $directRows->sum('total_amount');
         $installmentRevenue = (float) $installmentRows->sum('total_amount');
-        $totalCost = (float) $enrichedSales->sum('cost_total');
-        $grossProfitTotal = $netRevenueTotal - $totalCost;
-        $avgMargin = $netRevenueTotal > 0 ? round(($grossProfitTotal / $netRevenueTotal) * 100, 1) : 0.0;
+        $totalCost = $canViewCost ? (float) $enrichedSales->sum('cost_total') : null;
+        $grossProfitTotal = $canViewCost ? ($netRevenueTotal - (float) $totalCost) : null;
+        $avgMargin = ($canViewCost && $netRevenueTotal > 0) ? round(($grossProfitTotal / $netRevenueTotal) * 100, 1) : null;
 
         // Grouped Vehicle Breakdown
         $byVehicle = $enrichedSales
             ->groupBy(fn ($row) => $row['vehicle_id'] ? 'V:'.$row['vehicle_id'] : 'P:'.$row['plate_number'])
-            ->map(function ($group) {
+            ->map(function ($group) use ($canViewCost) {
                 $first = $group->first();
                 $directGrp = $group->where('sales_type', 'direct');
                 $instGrp = $group->where('sales_type', 'installment');
                 $totRev = (float) $group->sum('total_amount');
                 $totNetRev = (float) $group->sum('net_revenue');
-                $totProfit = (float) $group->sum('gross_profit');
+                $totProfit = $canViewCost ? (float) $group->sum('gross_profit') : null;
 
                 return [
                     'vehicle_id' => $first['vehicle_id'],
@@ -1297,8 +1323,8 @@ class ReportController extends Controller
                     'financed_principal' => round((float) $instGrp->sum('financed_principal'), 2),
                     'total_revenue' => round($totRev, 2),
                     'net_revenue' => round($totNetRev, 2),
-                    'gross_profit' => round($totProfit, 2),
-                    'margin_percent' => $totNetRev > 0 ? round(($totProfit / $totNetRev) * 100, 1) : 0.0,
+                    'gross_profit' => $canViewCost ? round((float) $totProfit, 2) : null,
+                    'margin_percent' => ($canViewCost && $totNetRev > 0) ? round(((float) $totProfit / $totNetRev) * 100, 1) : null,
                     'units_sold' => (float) $group->sum('units_sold'),
                 ];
             })
@@ -1328,8 +1354,8 @@ class ReportController extends Controller
                 'installment_principal_total' => round((float) $installmentRows->sum('financed_principal'), 2),
                 'cash_received_total' => round((float) $enrichedSales->sum('deposit_paid'), 2),
                 'total_units_sold' => (float) $enrichedSales->sum('units_sold'),
-                'total_cost' => round($totalCost, 2),
-                'gross_profit' => round($grossProfitTotal, 2),
+                'total_cost' => $canViewCost ? round((float) $totalCost, 2) : null,
+                'gross_profit' => $canViewCost ? round((float) $grossProfitTotal, 2) : null,
                 'avg_margin_percent' => $avgMargin,
                 'active_vehicles_count' => $byVehicle->count(),
             ],
@@ -1628,6 +1654,9 @@ class ReportController extends Controller
             'branch_id' => 'nullable|integer|exists:branches,id',
             'date' => 'nullable|date_format:Y-m-d',
         ]);
+        if (! empty($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
 
         $branchIds = $this->branchScope($r, DB::table('branches'), 'id')
             ->when($data['branch_id'] ?? null, fn ($q, $id) => $q->where('id', $id))
