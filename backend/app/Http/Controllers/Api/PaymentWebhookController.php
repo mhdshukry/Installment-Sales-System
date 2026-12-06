@@ -18,39 +18,33 @@ class PaymentWebhookController extends Controller
 {
     public function handlePayHere(Request $request, InstallmentService $installmentService): JsonResponse
     {
-        $payload = $request->all();
-        $merchantId = $request->input('merchant_id', '');
-        $orderId = $request->input('order_id', '');
-        $paymentId = $request->input('payment_id', '');
-        $amount = (float) $request->input('payhere_amount', 0);
-        $currency = $request->input('payhere_currency', 'LKR');
-        $statusCode = (int) $request->input('status_code', 0);
-        $receivedSig = $request->input('md5sig', '');
+        $configuredMerchantSecret = trim((string) config('services.payhere.merchant_secret', ''));
+        if ($configuredMerchantSecret === '') {
+            Log::warning('PayHere webhook rejected: PAYHERE_MERCHANT_SECRET is not configured.');
+            return response()->json(['status' => 'error', 'message' => 'PayHere webhook secret is not configured.'], 503);
+        }
 
-        // Expected signature calculation
-        $configuredMerchantSecret = config('services.payhere.merchant_secret', env('PAYHERE_MERCHANT_SECRET', '4N94P83B4009N'));
+        $payload = $request->all();
+        $merchantId = (string) $request->input('merchant_id', '');
+        $orderId = (string) $request->input('order_id', '');
+        $paymentId = (string) $request->input('payment_id', '');
+        $amount = (float) $request->input('payhere_amount', 0);
+        $currency = (string) $request->input('payhere_currency', 'LKR');
+        $statusCode = (int) $request->input('status_code', 0);
+        $receivedSig = (string) $request->input('md5sig', '');
+
+        $configuredMerchantId = trim((string) config('services.payhere.merchant_id', ''));
+        if ($configuredMerchantId !== '' && ! hash_equals($configuredMerchantId, $merchantId)) {
+            $this->logWebhookFailure('payhere', $paymentId, $orderId, $amount, $currency, 'invalid_signature', false, $payload, 'PayHere merchant ID mismatch.');
+            return response()->json(['status' => 'error', 'message' => 'Invalid merchant ID'], 400);
+        }
+
+        // Expected PayHere MD5 signature calculation
         $secretHash = strtoupper(md5($configuredMerchantSecret));
         $expectedSig = strtoupper(md5($merchantId . $orderId . number_format($amount, 2, '.', '') . $currency . $statusCode . $secretHash));
 
-        // Signature check: Allow sandbox or match
-        $isSignatureValid = hash_equals($expectedSig, strtoupper($receivedSig)) || config('app.env') !== 'production';
-
-        if (!$isSignatureValid) {
-            DB::table('payment_webhook_logs')->insert([
-                'gateway' => 'payhere',
-                'webhook_id' => $paymentId ?: (string) Str::uuid(),
-                'order_id' => $orderId,
-                'payment_reference' => $paymentId,
-                'amount' => $amount,
-                'currency' => $currency,
-                'status' => 'invalid_signature',
-                'signature_valid' => false,
-                'payload' => json_encode($payload),
-                'error_message' => 'PayHere MD5 checksum mismatch.',
-                'processed_at' => now(),
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
+        if ($receivedSig === '' || ! hash_equals($expectedSig, strtoupper($receivedSig))) {
+            $this->logWebhookFailure('payhere', $paymentId, $orderId, $amount, $currency, 'invalid_signature', false, $payload, 'PayHere MD5 checksum mismatch.');
 
             return response()->json(['status' => 'error', 'message' => 'Invalid signature'], 400);
         }
@@ -195,12 +189,28 @@ class PaymentWebhookController extends Controller
 
     public function handleGenericIpg(Request $request, InstallmentService $installmentService): JsonResponse
     {
+        $configuredSecret = trim((string) config('services.ipg_webhook.secret', ''));
+        if ($configuredSecret === '') {
+            Log::warning('Generic IPG webhook rejected: IPG_WEBHOOK_SECRET is not configured.');
+            return response()->json(['status' => 'error', 'message' => 'IPG webhook secret is not configured.'], 503);
+        }
+
         $payload = $request->all();
-        $orderId = $request->input('order_id') ?: $request->input('reference', '');
-        $paymentRef = $request->input('transaction_id') ?: $request->input('payment_reference', (string) Str::uuid());
+        $orderId = (string) ($request->input('order_id') ?: $request->input('reference', ''));
+        $paymentRef = (string) ($request->input('transaction_id') ?: $request->input('payment_reference', (string) Str::uuid()));
         $amount = (float) $request->input('amount', 0);
-        $status = strtolower($request->input('status', 'success'));
-        $gateway = $request->input('gateway', 'commercial_bank_ipg');
+        $currency = (string) $request->input('currency', 'LKR');
+        $status = strtolower((string) $request->input('status', 'success'));
+        $gateway = (string) $request->input('gateway', 'commercial_bank_ipg');
+
+        $rawSignature = (string) ($request->header('X-Webhook-Signature') ?: $request->header('X-Signature', ''));
+        $providedSig = strtolower(preg_replace('/^sha256=/i', '', trim($rawSignature)) ?? '');
+        $expectedSig = hash_hmac('sha256', (string) $request->getContent(), $configuredSecret);
+
+        if ($providedSig === '' || ! hash_equals($expectedSig, $providedSig)) {
+            $this->logWebhookFailure($gateway, $paymentRef, $orderId, $amount, $currency, 'invalid_signature', false, $payload, 'IPG HMAC-SHA256 signature mismatch.');
+            return response()->json(['status' => 'error', 'message' => 'Invalid webhook signature'], 401);
+        }
 
         if ($amount <= 0 || !in_array($status, ['success', 'completed', 'paid', 'captured'])) {
             return response()->json(['status' => 'ignored', 'message' => 'Non-actionable IPG event'], 200);
@@ -335,5 +345,33 @@ class PaymentWebhookController extends Controller
         }
 
         throw new \RuntimeException('No active authorized collector account found to process payment webhook.');
+    }
+
+    private function logWebhookFailure(
+        string $gateway,
+        string $paymentReference,
+        string $orderId,
+        float $amount,
+        string $currency,
+        string $status,
+        bool $signatureValid,
+        array $payload,
+        string $errorMessage
+    ): void {
+        DB::table('payment_webhook_logs')->insert([
+            'gateway' => $gateway,
+            'webhook_id' => $paymentReference ?: (string) Str::uuid(),
+            'order_id' => $orderId,
+            'payment_reference' => $paymentReference,
+            'amount' => $amount,
+            'currency' => $currency,
+            'status' => $status,
+            'signature_valid' => $signatureValid,
+            'payload' => json_encode($payload),
+            'error_message' => $errorMessage,
+            'processed_at' => now(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
     }
 }
