@@ -1,3 +1,24 @@
 <?php
+
 namespace App\Models;
-class ProductVariant extends \Illuminate\Database\Eloquent\Model {protected $guarded=['id'];protected $casts=['attributes'=>'array'];public function product(){return $this->belongsTo(Product::class);}}
+
+use Illuminate\Database\Eloquent\Model;
+
+class ProductVariant extends Model
+{
+    protected $guarded = ['id'];
+
+    protected $casts = [
+        'attributes' => 'array',
+    ];
+
+    public function product()
+    {
+        return $this->belongsTo(Product::class);
+    }
+
+    public function parent()
+    {
+        return $this->belongsTo(Product::class, 'parent_product_id');
+    }
+}
