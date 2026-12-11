@@ -218,7 +218,10 @@ class InventoryController extends Controller
         );
 
         $perPage = (int) $r->query('per_page', 50);
-        $paginated = $record->balances()->with('product')->orderBy('product_id')->paginate($perPage);
+        $paginated = $record->balances()
+            ->with(['product' => fn ($q) => $q->with('variantRecord.parent')->withCount('variants')])
+            ->orderBy('product_id')
+            ->paginate($perPage);
 
         if (!$canViewCost) {
             $paginated->getCollection()->each(function ($b) {
@@ -276,6 +279,21 @@ class InventoryController extends Controller
     public function post(StockRequest $r, StockApprovalService $service)
     {
         return response()->json($service->propose($r->user(), $r->validated()), 201);
+    }
+
+    public function postTransferBatch(Request $r, StockApprovalService $service)
+    {
+        $data = $r->validate([
+            'location_id' => 'required|integer|exists:inventory_locations,id',
+            'destination_id' => 'required|integer|different:location_id|exists:inventory_locations,id',
+            'reason' => 'required|string|min:5|max:2000',
+            'idempotency_key' => 'required|uuid',
+            'items' => 'required|array|min:1|max:50',
+            'items.*.product_id' => 'required|integer|distinct|exists:products,id',
+            'items.*.quantity' => 'required|numeric|gt:0|max:9999999|decimal:0,3',
+        ]);
+
+        return response()->json($service->proposeTransferBatch($r->user(), $data), 201);
     }
 
     public function approve(Request $r, int $id, StockApprovalService $service)
