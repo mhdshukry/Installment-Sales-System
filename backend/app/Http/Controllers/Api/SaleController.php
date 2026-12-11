@@ -21,7 +21,7 @@ class SaleController extends Controller
         $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
 
         $query = BranchAccess::query(Sale::query(), $r->user())
-            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user']);
+            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation']);
 
         if ($r->filled('branch_id')) {
             $bId = $r->integer('branch_id');
@@ -30,6 +30,18 @@ class SaleController extends Controller
         }
         if ($r->filled('trip_id')) {
             $query->where('trip_id', $r->integer('trip_id'));
+        }
+        if ($r->query('channel') === 'fleet') {
+            $query->where(function ($sub) {
+                $sub->whereNotNull('trip_id')
+                    ->orWhereHas('inventoryLocation', fn ($lq) => $lq->where('type', 'vehicle'));
+            });
+        } elseif ($r->query('channel') === 'showroom') {
+            $query->whereNull('trip_id')
+                ->where(function ($sub) {
+                    $sub->whereNull('inventory_location_id')
+                        ->orWhereHas('inventoryLocation', fn ($lq) => $lq->where('type', '!=', 'vehicle'));
+                });
         }
         if ($r->filled('search')) {
             $term = '%'.trim((string) $r->query('search')).'%';
@@ -48,7 +60,7 @@ class SaleController extends Controller
         Gate::authorize('sales.view');
 
         return BranchAccess::query(Sale::query(), $r->user())
-            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount.schedules', 'installmentAccount.guarantors', 'user'])
+            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount.schedules', 'installmentAccount.guarantors', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation'])
             ->findOrFail($id);
     }
 
