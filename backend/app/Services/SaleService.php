@@ -39,13 +39,20 @@ class SaleService
             }
             if (! empty($data['customer_id'])) {
                 $customer = Customer::findOrFail($data['customer_id']);
-                abort_unless($customer->branch_id === $location->branch_id && $customer->active && ! $customer->blocked, 422, 'Customer is not eligible at this branch.');
+                abort_unless(
+                    BranchAccess::sameCompanyEligible($actor, (int) $location->branch_id, (int) $customer->branch_id)
+                        && $customer->active
+                        && ! $customer->blocked,
+                    422,
+                    'Customer is not eligible at this branch.'
+                );
             }
             if (! empty($data['guarantor_ids'])) {
                 $guarantorIds = array_values(array_unique(array_map('intval', $data['guarantor_ids'])));
-                $validGuarantorCount = Guarantor::whereIn('id', $guarantorIds)
-                    ->where('branch_id', $location->branch_id)
-                    ->count();
+                $guarantors = Guarantor::whereIn('id', $guarantorIds)->get(['id', 'branch_id']);
+                $validGuarantorCount = $guarantors->filter(
+                    fn ($g) => BranchAccess::sameCompanyEligible($actor, (int) $location->branch_id, (int) $g->branch_id)
+                )->count();
                 abort_unless($validGuarantorCount === count($guarantorIds), 422, 'Guarantor belongs to another branch.');
             }
             $lines = [];
@@ -55,14 +62,19 @@ class SaleService
                 ? 'installment'
                 : ($data['sale_type'] ?? 'cash');
             $items = collect($data['items'])->sortBy('product_id');
+            $requestedNonSerialByProduct = [];
             foreach ($items as $item) {
                 $product = Product::whereKey($item['product_id'])->lockForUpdate()->firstOrFail();
                 if ($trip) {
                     abort_unless($trip->manifest()->where('product_id', $product->id)->exists(), 422, 'Product is not on the approved manifest.');
                 }
 
-                // Validate stock availability for non-serial-tracked products
+                // Validate stock availability across all lines (including promo gifts) for non-serial-tracked products
                 if (! $product->serial_tracked) {
+                    $requested = Decimal::scaled((string) $item['quantity'], 3);
+                    $totalRequested = ($requestedNonSerialByProduct[$product->id] ?? 0) + $requested;
+                    $requestedNonSerialByProduct[$product->id] = $totalRequested;
+
                     $balance = StockBalance::where('inventory_location_id', $location->id)
                         ->where('product_id', $product->id)
                         ->lockForUpdate()
@@ -71,10 +83,11 @@ class SaleService
                         $available = Decimal::scaled($balance->quantity, 3)
                             - Decimal::scaled($balance->reserved, 3)
                             - Decimal::scaled($balance->quarantined, 3);
-                        $requested = Decimal::scaled((string) $item['quantity'], 3);
-                        if ($available < $requested) {
+                        if ($available < $totalRequested) {
+                            $availFmt = number_format(max(0, $available) / 1000, 3, '.', '');
+                            $reqFmt = number_format($totalRequested / 1000, 3, '.', '');
                             throw ValidationException::withMessages([
-                                'items' => "Insufficient stock for {$product->name} (SKU: {$product->sku}) at {$location->name}. Available: {$available}, Requested: {$requested}"
+                                'items' => "Insufficient stock for {$product->name} (SKU: {$product->sku}) at {$location->name}. Available: {$availFmt}, Requested: {$reqFmt}"
                             ]);
                         }
                     } else {
@@ -169,7 +182,7 @@ class SaleService
                 app(StockService::class)->move($actor, $location->id, $line['product_id'], -Decimal::scaled($line['quantity'], 3), 'sale', 'Sale '.$sale->reference, $sale->reference, $sale->id,null,$tracking);
             }
             $sale->payments()->createMany($data['payments']);
-            $account = $installment ? app(InstallmentService::class)->open($sale, $paid, $data['installment_scheme_version_id'], $data['first_due_date'], $data['guarantor_ids'] ?? []) : null;
+            $account = $installment ? app(InstallmentService::class)->open($sale, $paid, $data['installment_scheme_version_id'], $data['first_due_date'], $data['guarantor_ids'] ?? [], $actor) : null;
             if ($sale->customer_id) {
                 app(SmsOutboxService::class)->enqueue('sale:'.$sale->reference, $sale->branch_id, $sale->customer_id, 'sale', ['reference' => $sale->reference, 'total' => $sale->total, 'deposit' => Decimal::format($paid)]);
             }
