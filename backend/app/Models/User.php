@@ -58,4 +58,9 @@ class User extends Authenticatable
     {
         return $this->belongsToMany(Branch::class);
     }
+
+    public function staffProfile()
+    {
+        return $this->hasOne(Staff::class);
+    }
 }
