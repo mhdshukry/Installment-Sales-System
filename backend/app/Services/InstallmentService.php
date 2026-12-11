@@ -17,7 +17,7 @@ use Illuminate\Validation\ValidationException;
 
 class InstallmentService
 {
-    public function open(Sale $sale, int $deposit, int $versionId, string $firstDue, array $guarantorIds = []): InstallmentAccount
+    public function open(Sale $sale, int $deposit, int $versionId, string $firstDue, array $guarantorIds = [], ?User $actor = null): InstallmentAccount
     {
         $version = InstallmentSchemeVersion::with('scheme')->findOrFail($versionId);
         abort_unless($version->scheme->active, 422, 'Scheme is inactive.');
@@ -34,9 +34,12 @@ class InstallmentService
         $account->schedules()->createMany($calculation['schedule']);
         if ($guarantorIds) {
             $uniqueGuarantors = array_values(array_unique(array_map('intval', $guarantorIds)));
-            $validCount = Guarantor::whereIn('id', $uniqueGuarantors)
-                ->where('branch_id', $sale->branch_id)
-                ->count();
+            $actingUser = $actor ?? auth()->user();
+            $guarantors = Guarantor::whereIn('id', $uniqueGuarantors)->get(['id', 'branch_id']);
+            $validCount = $guarantors->filter(fn ($g) => $actingUser instanceof User
+                ? BranchAccess::sameCompanyEligible($actingUser, (int) $sale->branch_id, (int) $g->branch_id)
+                : (int) $g->branch_id === (int) $sale->branch_id
+            )->count();
             abort_unless($validCount === count($uniqueGuarantors), 422, 'Guarantor belongs to another branch.');
             $account->guarantors()->sync($uniqueGuarantors);
         }
