@@ -40,6 +40,11 @@ class Sale extends Model
         return $this->belongsTo(Trip::class);
     }
 
+    public function inventoryLocation()
+    {
+        return $this->belongsTo(InventoryLocation::class, 'inventory_location_id');
+    }
+
     public function user()
     {
         return $this->belongsTo(User::class, 'created_by');
