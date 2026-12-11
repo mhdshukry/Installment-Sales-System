@@ -4,15 +4,19 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
+use App\Models\DeliveryRoute;
 use App\Models\InstallmentAccount;
 use App\Models\InstallmentScheme;
 use App\Models\InstallmentSchemeVersion;
+use App\Models\Trip;
 use App\Services\AuditService;
 use App\Services\InstallmentCalculator;
 use App\Services\InstallmentService;
 use App\Services\InstallmentAdjustmentService;
 use App\Support\BranchAccess;
 use App\Support\Decimal;
+use App\Support\RouteCityMatcher;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -193,18 +197,48 @@ class InstallmentController extends Controller
             $accountsQuery->where('branch_id', $bId);
         }
 
+        if ($r->filled('customer_id')) {
+            $accountsQuery->where('customer_id', $r->integer('customer_id'));
+        }
+
+        if ($r->filled('status')) {
+            $accountsQuery->where('status', (string) $r->query('status'));
+        }
+
+        if ($r->filled('search')) {
+            $term = '%' . trim((string) $r->query('search')) . '%';
+            $accountsQuery->where(function ($q) use ($term) {
+                $q->where('document_number', 'like', $term)
+                    ->orWhereHas('customer', function ($cq) use ($term) {
+                        $cq->where('name', 'like', $term)
+                            ->orWhere('code', 'like', $term)
+                            ->orWhere('phone', 'like', $term)
+                            ->orWhere('identity_number', 'like', $term);
+                    });
+            });
+        }
+
+        $perPage = max(1, min(200, (int) $r->query('per_page', 50)));
+
         $accounts = $accountsQuery
             ->latest('id')
-            ->paginate(50);
+            ->paginate($perPage);
 
         $accountIds = $accounts->pluck('id');
         $scheduleBalances = DB::table('v_installment_schedule_balances')
             ->whereIn('installment_account_id', $accountIds)
             ->get()
             ->groupBy('installment_account_id');
+        $ledgerBalances = DB::table('receivable_ledger')
+            ->whereIn('installment_account_id', $accountIds)
+            ->groupBy('installment_account_id')
+            ->selectRaw('installment_account_id, COALESCE(SUM(debit - credit), 0) AS balance')
+            ->pluck('balance', 'installment_account_id');
 
-        $accounts->getCollection()->transform(function ($acc) use ($service, $scheduleBalances) {
-            $outstanding = $service->balance($acc->id);
+        $accounts->getCollection()->transform(function ($acc) use ($service, $scheduleBalances, $ledgerBalances) {
+            $outstanding = $ledgerBalances->has($acc->id)
+                ? bcadd((string) $ledgerBalances->get($acc->id), '0', 2)
+                : $service->balance($acc->id);
             $terms = $acc->terms ?? [];
             $firstSchedule = $acc->schedules->first();
 
@@ -958,5 +992,290 @@ class InstallmentController extends Controller
                 'closing_balance' => $finalBalance,
             ],
         ]);
+    }
+
+    public function fieldCollections(Request $r)
+    {
+        Gate::authorize('installments.view');
+
+        $data = $r->validate([
+            'trip_id' => 'nullable|integer|exists:trips,id',
+            'route_id' => 'nullable|integer|exists:routes,id',
+            'branch_id' => 'nullable|integer|exists:branches,id',
+            'scope' => 'nullable|string|in:route,all',
+        ]);
+
+        if (! empty($data['branch_id'])) {
+            BranchAccess::ensure($r->user(), (int) $data['branch_id']);
+        }
+
+        $trip = null;
+        if (! empty($data['trip_id'])) {
+            $trip = Trip::with('route')->findOrFail((int) $data['trip_id']);
+            BranchAccess::ensure($r->user(), $trip->branch_id);
+        }
+
+        $route = null;
+        if (! empty($data['route_id'])) {
+            $route = DeliveryRoute::findOrFail((int) $data['route_id']);
+            BranchAccess::ensure($r->user(), $route->branch_id);
+        } elseif ($trip && $trip->route) {
+            $route = $trip->route;
+        }
+
+        $routeStops = $route ? RouteCityMatcher::extractRouteStops($route) : [];
+        $pinnedStopMap = $route
+            ? DB::table('route_stops')
+                ->where('route_id', $route->id)
+                ->pluck('sequence', 'customer_id')
+                ->map(fn ($seq) => (int) $seq)
+                ->all()
+            : [];
+
+        $scope = $data['scope'] ?? ($route ? 'route' : 'all');
+
+        $accountsQuery = DB::table('installment_accounts as a')
+            ->join('customers as c', 'c.id', '=', 'a.customer_id')
+            ->leftJoin('branches as b', 'b.id', '=', 'a.branch_id')
+            ->whereNotIn('a.status', ['settled', 'closed', 'cancelled']);
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $accountsQuery->whereIn('a.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+        // Only restrict customer accounts to a single branch when no route/trip is active,
+        // because head-office dispatch routes routinely collect for showroom-originated accounts.
+        if (! $route && ! $trip && ! empty($data['branch_id'])) {
+            $accountsQuery->where('a.branch_id', (int) $data['branch_id']);
+        }
+
+        $accounts = $accountsQuery->select(
+            'a.id',
+            'a.branch_id',
+            'a.customer_id',
+            'a.sale_id',
+            'a.document_number',
+            'a.principal',
+            'a.interest',
+            'a.deposit',
+            'a.terms',
+            'a.status',
+            'c.name as customer_name',
+            'c.phone as customer_phone',
+            'c.identity_number as customer_nic',
+            'c.address as customer_address',
+            'b.name as branch_name'
+        )->orderBy('a.id')->get();
+
+        if ($accounts->isEmpty()) {
+            return response()->json([
+                'data' => [],
+                'route' => $route ? $this->formatRouteSummary($route, $routeStops) : null,
+                'summary' => $this->emptyFieldCollectionSummary(),
+            ]);
+        }
+
+        $accountIds = $accounts->pluck('id')->all();
+        $saleIds = $accounts->pluck('sale_id')->filter()->unique()->values()->all();
+
+        $unpaidSchedules = DB::table('v_installment_schedule_balances')
+            ->whereIn('installment_account_id', $accountIds)
+            ->where('outstanding', '>', 0)
+            ->orderBy('due_date')
+            ->orderBy('number')
+            ->get()
+            ->groupBy('installment_account_id');
+
+        $totalScheduleCounts = DB::table('installment_schedules')
+            ->whereIn('installment_account_id', $accountIds)
+            ->selectRaw('installment_account_id, COUNT(*) as total_count')
+            ->groupBy('installment_account_id')
+            ->pluck('total_count', 'installment_account_id');
+
+        $ledgerBalances = DB::table('v_receivable_balances')
+            ->whereIn('installment_account_id', $accountIds)
+            ->pluck('outstanding', 'installment_account_id');
+
+        $productNamesBySale = $saleIds !== []
+            ? DB::table('sale_items as si')
+                ->join('products as p', 'p.id', '=', 'si.product_id')
+                ->whereIn('si.sale_id', $saleIds)
+                ->orderBy('si.id')
+                ->get(['si.sale_id', 'p.name'])
+                ->groupBy('sale_id')
+                ->map(fn ($rows) => $rows->pluck('name')->filter()->unique()->implode(', '))
+            : collect();
+
+        $tz = config('app.timezone', 'Asia/Colombo');
+        $todayCarbon = CarbonImmutable::today($tz);
+        $todayStr = $todayCarbon->toDateString();
+
+        $allRecords = [];
+        foreach ($accounts as $acc) {
+            $schedules = $unpaidSchedules->get($acc->id, collect());
+            if ($schedules->isEmpty()) {
+                continue;
+            }
+
+            $nextSchedule = $schedules->first();
+            $dueDate = (string) $nextSchedule->due_date;
+            $dueCarbon = CarbonImmutable::parse($dueDate, $tz)->startOfDay();
+
+            if ($dueDate < $todayStr) {
+                $dueStatus = 'overdue';
+                $daysOverdue = max(1, (int) $dueCarbon->diffInDays($todayCarbon));
+                $daysUntilDue = 0;
+            } elseif ($dueDate === $todayStr) {
+                $dueStatus = 'today';
+                $daysOverdue = 0;
+                $daysUntilDue = 0;
+            } else {
+                $dueStatus = 'upcoming';
+                $daysOverdue = 0;
+                $daysUntilDue = max(1, (int) $todayCarbon->diffInDays($dueCarbon));
+            }
+
+            $dueNowSchedules = $schedules->filter(fn ($s) => (string) $s->due_date <= $todayStr);
+            $overdueSchedules = $schedules->filter(fn ($s) => (string) $s->due_date < $todayStr);
+            $dueNowAmount = round((float) $dueNowSchedules->sum('outstanding'), 2);
+            $nextInstallmentAmount = round((float) $nextSchedule->outstanding, 2);
+            $collectibleAmount = $dueNowAmount > 0 ? $dueNowAmount : $nextInstallmentAmount;
+
+            $scheduleOutstandingSum = round((float) $schedules->sum('outstanding'), 2);
+            $totalOutstanding = $ledgerBalances->has($acc->id)
+                ? round(max(0, (float) $ledgerBalances->get($acc->id)), 2)
+                : $scheduleOutstandingSum;
+            if ($totalOutstanding <= 0) {
+                continue;
+            }
+
+            $terms = is_string($acc->terms) ? json_decode($acc->terms, true) : (array) ($acc->terms ?? []);
+            $totalInstallments = (int) ($terms['installments'] ?? $totalScheduleCounts->get($acc->id) ?? $schedules->count());
+            $customerCity = RouteCityMatcher::extractCity($acc->customer_address);
+            $match = $route
+                ? RouteCityMatcher::matchCustomer($routeStops, $acc->customer_address, $pinnedStopMap, (int) $acc->customer_id)
+                : null;
+
+            $allRecords[] = [
+                'schedule_id' => (int) $nextSchedule->schedule_id,
+                'installment_account_id' => (int) $acc->id,
+                'customer_id' => (int) $acc->customer_id,
+                'branch_id' => (int) $acc->branch_id,
+                'account_number' => $acc->document_number ?: "AGR-{$acc->id}",
+                'customer_name' => $acc->customer_name ?: 'Customer',
+                'customer_phone' => $acc->customer_phone,
+                'customer_nic' => $acc->customer_nic,
+                'customer_address' => $acc->customer_address ?: ($acc->branch_name ? "{$acc->branch_name} Coverage Area" : null),
+                'customer_city' => $customerCity,
+                'product_name' => ($acc->sale_id ? $productNamesBySale->get($acc->sale_id) : null) ?: 'Consumer Equipment',
+                'branch_name' => $acc->branch_name,
+                'due_date' => $dueDate,
+                'due_status' => $dueStatus,
+                'days_overdue' => $daysOverdue,
+                'days_until_due' => $daysUntilDue,
+                'outstanding' => $collectibleAmount,
+                'due_now_amount' => $dueNowAmount,
+                'next_installment_amount' => $nextInstallmentAmount,
+                'total_outstanding' => $totalOutstanding,
+                'installment_number' => (int) $nextSchedule->number,
+                'total_installments' => $totalInstallments,
+                'overdue_installments_count' => $overdueSchedules->count(),
+                'total_price' => round((float) $acc->principal + (float) $acc->deposit, 2),
+                'route_matched' => $match !== null,
+                'matched_by' => $match['matched_by'] ?? null,
+                'matched_stop_sequence' => $match['stop_sequence'] ?? null,
+                'matched_stop_name' => $match['stop_name'] ?? null,
+                'matched_stop_city' => $match['stop_city'] ?? null,
+            ];
+        }
+
+        $matchedRecords = array_values(array_filter($allRecords, fn (array $row) => $row['route_matched']));
+        $visibleRecords = ($route && $scope === 'route') ? $matchedRecords : $allRecords;
+
+        usort($visibleRecords, function (array $a, array $b) {
+            if ($a['route_matched'] !== $b['route_matched']) {
+                return $a['route_matched'] ? -1 : 1;
+            }
+            if ($b['days_overdue'] !== $a['days_overdue']) {
+                return $b['days_overdue'] <=> $a['days_overdue'];
+            }
+            $dueCmp = strcmp($a['due_date'], $b['due_date']);
+            if ($dueCmp !== 0) {
+                return $dueCmp;
+            }
+
+            return ($a['matched_stop_sequence'] ?? PHP_INT_MAX) <=> ($b['matched_stop_sequence'] ?? PHP_INT_MAX);
+        });
+
+        $cityCounts = [];
+        foreach ($matchedRecords as $row) {
+            $cityLabel = $row['matched_stop_city'] ?: ($row['customer_city'] ?: 'Other');
+            $cityKey = RouteCityMatcher::normalizeCity($cityLabel);
+            if (! isset($cityCounts[$cityKey])) {
+                $cityCounts[$cityKey] = [
+                    'city' => $cityLabel,
+                    'sequence' => $row['matched_stop_sequence'] ?? 999,
+                    'count' => 0,
+                    'collectible' => 0.0,
+                ];
+            }
+            $cityCounts[$cityKey]['count']++;
+            $cityCounts[$cityKey]['collectible'] = round($cityCounts[$cityKey]['collectible'] + $row['outstanding'], 2);
+        }
+        $cityBreakdown = array_values($cityCounts);
+        usort($cityBreakdown, fn (array $a, array $b) => $a['sequence'] <=> $b['sequence']);
+
+        $summary = [
+            'total_matched' => count($matchedRecords),
+            'total_branch_accounts' => count($allRecords),
+            'collectible_due_now' => round(array_sum(array_column($visibleRecords, 'outstanding')), 2),
+            'total_receivable' => round(array_sum(array_column($visibleRecords, 'total_outstanding')), 2),
+            'overdue_count' => count(array_filter($visibleRecords, fn (array $r) => $r['due_status'] === 'overdue')),
+            'due_today_count' => count(array_filter($visibleRecords, fn (array $r) => $r['due_status'] === 'today')),
+            'upcoming_count' => count(array_filter($visibleRecords, fn (array $r) => $r['due_status'] === 'upcoming')),
+            'critical_count' => count(array_filter($visibleRecords, fn (array $r) => $r['days_overdue'] > 30)),
+            'city_breakdown' => $cityBreakdown,
+        ];
+
+        return response()->json([
+            'data' => $visibleRecords,
+            'route' => $route ? $this->formatRouteSummary($route, $routeStops) : null,
+            'summary' => $summary,
+        ]);
+    }
+
+    /**
+     * @param array<int, array{sequence:int, name:string, city:string, city_key:string}> $routeStops
+     */
+    private function formatRouteSummary(DeliveryRoute $route, array $routeStops): array
+    {
+        $planning = is_array($route->planning) ? $route->planning : [];
+
+        return [
+            'id' => $route->id,
+            'code' => $route->code,
+            'name' => $route->name,
+            'selling_corridor' => $planning['selling_corridor'] ?? null,
+            'cities' => array_values(array_unique(array_map(fn ($s) => $s['city'], $routeStops))),
+            'stops' => array_map(fn ($s) => [
+                'sequence' => $s['sequence'],
+                'name' => $s['name'],
+                'city' => $s['city'],
+            ], $routeStops),
+        ];
+    }
+
+    private function emptyFieldCollectionSummary(): array
+    {
+        return [
+            'total_matched' => 0,
+            'total_branch_accounts' => 0,
+            'collectible_due_now' => 0.0,
+            'total_receivable' => 0.0,
+            'overdue_count' => 0,
+            'due_today_count' => 0,
+            'upcoming_count' => 0,
+            'critical_count' => 0,
+            'city_breakdown' => [],
+        ];
     }
 }
