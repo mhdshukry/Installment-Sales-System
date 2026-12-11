@@ -68,7 +68,7 @@ class ResourceController extends Controller
         if ($resource === 'vehicles') {
             $query->with(['branch', 'location']);
         }
-        if (in_array($resource, ['warehouses', 'suppliers'])) {
+        if (in_array($resource, ['warehouses', 'suppliers', 'customers'])) {
             $query->with('branch');
         }
         if ($resource === 'staff') {
@@ -117,8 +117,12 @@ class ResourceController extends Controller
         }
 
         $records = $query->orderBy('id')->paginate($r->integer('per_page', 25));
-        if ($resource === 'customers' && $r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
-            $records->getCollection()->each->makeVisible(['identity_number', 'guarantor_nic']);
+        if ($resource === 'customers') {
+            $this->applyCustomerMetrics($records->getCollection());
+            $records->getCollection()->each->makeVisible(['monthly_income', 'credit_limit', 'credit_score']);
+            if ($r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
+                $records->getCollection()->each->makeVisible(['identity_number', 'guarantor_nic']);
+            }
         }
         if ($resource === 'products') {
             $this->applyScopedProductMetrics($r, $records->getCollection());
@@ -141,8 +145,12 @@ class ResourceController extends Controller
     public function show(Request $r, string $resource, int $id)
     {
         $record = $this->query($r, $resource, 'view')->findOrFail($id);
-        if ($resource === 'customers' && $r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
-            $record->makeVisible(['identity_number', 'guarantor_nic']);
+        if ($resource === 'customers') {
+            $this->applyCustomerMetrics([$record]);
+            $record->makeVisible(['monthly_income', 'credit_limit', 'credit_score']);
+            if ($r->boolean('with_nic') && $this->canViewCustomerNic($r)) {
+                $record->makeVisible(['identity_number', 'guarantor_nic']);
+            }
         }
         if ($resource === 'products') {
             $this->applyScopedProductMetrics($r, [$record]);
@@ -160,6 +168,51 @@ class ResourceController extends Controller
         }
 
         return $record;
+    }
+
+    private function applyCustomerMetrics(iterable $customers): void
+    {
+        $items = collect($customers)->filter()->values();
+        if ($items->isEmpty()) {
+            return;
+        }
+
+        $customerIds = $items->pluck('id')->all();
+        $accounts = DB::table('installment_accounts')
+            ->whereIn('customer_id', $customerIds)
+            ->select(['id', 'customer_id'])
+            ->get();
+
+        $balanceByCustomer = [];
+        if ($accounts->isNotEmpty()) {
+            $accountIds = $accounts->pluck('id')->all();
+            $ledgerByAcc = DB::table('receivable_ledger')
+                ->whereIn('installment_account_id', $accountIds)
+                ->groupBy('installment_account_id')
+                ->selectRaw('installment_account_id, COALESCE(SUM(debit - credit), 0) AS bal')
+                ->pluck('bal', 'installment_account_id');
+
+            $scheduleByAcc = DB::table('v_installment_schedule_balances')
+                ->whereIn('installment_account_id', $accountIds)
+                ->groupBy('installment_account_id')
+                ->selectRaw('installment_account_id, COALESCE(SUM(outstanding), 0) AS bal')
+                ->pluck('bal', 'installment_account_id');
+
+            foreach ($accounts as $acc) {
+                $accBal = $ledgerByAcc->has($acc->id)
+                    ? (float) $ledgerByAcc->get($acc->id)
+                    : (float) ($scheduleByAcc->get($acc->id) ?? 0);
+                $cid = (int) $acc->customer_id;
+                $balanceByCustomer[$cid] = ($balanceByCustomer[$cid] ?? 0.0) + max(0.0, $accBal);
+            }
+        }
+
+        foreach ($items as $customer) {
+            $customer->outstanding_balance = round((float) ($balanceByCustomer[(int) $customer->id] ?? 0.0), 2);
+            if ($customer->relationLoaded('branch') && $customer->branch) {
+                $customer->branch_name = $customer->branch->name;
+            }
+        }
     }
 
     private function applyScopedProductMetrics(Request $r, iterable $products): void
@@ -350,6 +403,14 @@ class ResourceController extends Controller
                     $result->makeVisible(['cost_price', 'average_cost']);
                 } else {
                     $result->makeHidden(['cost_price', 'average_cost']);
+                }
+            }
+            if ($resource === 'customers' && isset($result)) {
+                $result->load('branch');
+                $this->applyCustomerMetrics([$result]);
+                $result->makeVisible(['monthly_income', 'credit_limit', 'credit_score']);
+                if ($id && $this->canViewCustomerNic($r)) {
+                    $result->makeVisible(['identity_number', 'guarantor_nic']);
                 }
             }
 
