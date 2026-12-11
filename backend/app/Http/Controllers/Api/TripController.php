@@ -29,22 +29,7 @@ class TripController extends Controller
         }
 
         $paginated = $query->latest('id')->paginate(50);
-        $tripIds = collect($paginated->items())->pluck('id')->all();
-
-        if ($tripIds !== []) {
-            $discCounts = \Illuminate\Support\Facades\DB::table('trip_discrepancies')
-                ->whereIn('trip_id', $tripIds)
-                ->selectRaw("trip_id, COUNT(*) as total_count, SUM(CASE WHEN status != 'approved' THEN 1 ELSE 0 END) as pending_count")
-                ->groupBy('trip_id')
-                ->get()
-                ->keyBy('trip_id');
-
-            foreach ($paginated->items() as $trip) {
-                $row = $discCounts->get($trip->id);
-                $trip->setAttribute('discrepancies_count', (int) ($row->total_count ?? 0));
-                $trip->setAttribute('discrepancies_pending', (int) ($row->pending_count ?? 0));
-            }
-        }
+        $this->enrichTripMetrics($paginated->items());
 
         return $paginated;
     }
@@ -52,24 +37,252 @@ class TripController extends Controller
     public function show(Request $r, int $id, TripService $service)
     {
         Gate::authorize('trips.view');
-        $trip = Trip::with(['vehicle', 'route', 'warehouse', 'staff', 'manifest.product'])->findOrFail($id);
+        $trip = Trip::with([
+            'branch',
+            'vehicle',
+            'route',
+            'warehouse',
+            'staff.roles',
+            'staff.staffProfile',
+            'creator',
+            'submittedBy',
+            'approvedBy',
+            'manifest.product.category',
+            'manifest.product.brand',
+        ])->findOrFail($id);
         $service->access($r->user(), $trip);
+        $this->enrichTripMetrics([$trip]);
+
+        $warehouseLocationId = InventoryLocation::where('warehouse_id', $trip->warehouse_id)
+            ->where('type', 'warehouse')
+            ->value('id');
+        if ($warehouseLocationId) {
+            $productIds = $trip->manifest->pluck('product_id')->unique()->filter()->values();
+            if ($productIds->isNotEmpty()) {
+                $balances = DB::table('stock_balances')
+                    ->where('inventory_location_id', $warehouseLocationId)
+                    ->whereIn('product_id', $productIds)
+                    ->get()
+                    ->keyBy('product_id');
+                foreach ($trip->manifest as $line) {
+                    $bal = $balances->get($line->product_id);
+                    $available = $bal
+                        ? max(0, (float) $bal->quantity - (float) $bal->reserved - (float) $bal->quarantined)
+                        : 0;
+                    $line->setAttribute('warehouse_available_qty', $available);
+                }
+            }
+        }
 
         return $trip;
+    }
+
+    /**
+     * Compute financial, discrepancy, and route-stop metrics for a collection of trips in batched queries.
+     *
+     * @param array<int, Trip> $trips
+     */
+    private function enrichTripMetrics(array $trips): void
+    {
+        if ($trips === []) {
+            return;
+        }
+
+        $tripIds = collect($trips)->pluck('id')->all();
+        $routeIds = collect($trips)->pluck('route_id')->filter()->unique()->values()->all();
+
+        $discCounts = DB::table('trip_discrepancies')
+            ->whereIn('trip_id', $tripIds)
+            ->selectRaw("trip_id, COUNT(*) as total_count, SUM(CASE WHEN status != 'approved' THEN 1 ELSE 0 END) as pending_count")
+            ->groupBy('trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
+        $salesTotals = DB::table('sales')
+            ->whereIn('trip_id', $tripIds)
+            ->where('status', 'posted')
+            ->selectRaw('trip_id, COALESCE(SUM(total), 0) as sold_total')
+            ->groupBy('trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
+        $collectedTotals = DB::table('sale_payments as sp')
+            ->join('sales as s', 's.id', '=', 'sp.sale_id')
+            ->whereIn('s.trip_id', $tripIds)
+            ->where('s.status', 'posted')
+            ->selectRaw('s.trip_id, COALESCE(SUM(sp.amount), 0) as collected_total')
+            ->groupBy('s.trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
+        $visitCounts = DB::table('trip_stop_visits')
+            ->whereIn('trip_id', $tripIds)
+            ->where('visited', true)
+            ->selectRaw('trip_id, COUNT(*) as visited_count')
+            ->groupBy('trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
+        $routeStopCounts = $routeIds !== []
+            ? DB::table('route_stops')
+                ->whereIn('route_id', $routeIds)
+                ->selectRaw('route_id, COUNT(*) as stop_count')
+                ->groupBy('route_id')
+                ->get()
+                ->keyBy('route_id')
+            : collect();
+
+        foreach ($trips as $trip) {
+            $disc = $discCounts->get($trip->id);
+            $trip->setAttribute('discrepancies_count', (int) ($disc->total_count ?? 0));
+            $trip->setAttribute('discrepancies_pending', (int) ($disc->pending_count ?? 0));
+
+            $loadedValue = (float) ($trip->manifest ?? collect())->sum(
+                fn ($line) => (float) ($line->quantity ?? 0) * (float) ($line->product->cash_price ?? 0)
+            );
+            $soldValue = (float) ($salesTotals->get($trip->id)->sold_total ?? 0);
+            $collectedValue = (float) ($collectedTotals->get($trip->id)->collected_total ?? 0);
+
+            $planningStops = is_array($trip->route?->planning['stops'] ?? null)
+                ? count($trip->route->planning['stops'])
+                : 0;
+            $dbStops = (int) ($routeStopCounts->get($trip->route_id)->stop_count ?? 0);
+            $totalStops = $planningStops > 0 ? $planningStops : $dbStops;
+            $completedStops = (int) ($visitCounts->get($trip->id)->visited_count ?? 0);
+            $progressPercent = $totalStops > 0
+                ? (int) min(100, round(($completedStops / $totalStops) * 100))
+                : 0;
+
+            $trip->setAttribute('loaded_value', round($loadedValue, 2));
+            $trip->setAttribute('sold_value', round($soldValue, 2));
+            $trip->setAttribute('collected_value', round($collectedValue, 2));
+            $trip->setAttribute('total_stops', $totalStops);
+            $trip->setAttribute('completed_stops', $completedStops);
+            $trip->setAttribute('progress_percent', $progressPercent);
+        }
     }
 
     public function inventory(Request $r, int $id, TripService $service)
     {
         Gate::authorize('trips.view');
-        $trip = Trip::findOrFail($id);
+        $trip = Trip::with(['manifest.product:id,sku,barcode,name,cash_price,serial_tracked'])->findOrFail($id);
         $service->access($r->user(), $trip);
         $items = [];
-        if ($trip->status === 'in_progress') {
-            $location = InventoryLocation::where('vehicle_id', $trip->vehicle_id)->firstOrFail();
-            $items = $location->balances()->with('product:id,sku,name,cash_price')->where('quantity', '>', 0)->whereIn('product_id', $trip->manifest()->select('product_id'))->get();
+        $unloadingItems = [];
+
+        $location = InventoryLocation::where('vehicle_id', $trip->vehicle_id)->first();
+
+        if ($trip->status === 'in_progress' && $location) {
+            $items = $location->balances()
+                ->with('product:id,sku,barcode,name,cash_price,serial_tracked')
+                ->where('quantity', '>', 0)
+                ->whereIn('product_id', $trip->manifest()->select('product_id'))
+                ->get();
         }
 
-        return ['trip_id' => $trip->id, 'status' => $trip->status, 'sellable_items' => $items];
+        if (in_array($trip->status, ['in_progress', 'end_requested', 'reconciling', 'closed'], true)) {
+            $balancesByProduct = $location
+                ? $location->balances()
+                    ->with('product:id,sku,barcode,name,cash_price,serial_tracked')
+                    ->whereIn('product_id', $trip->manifest()->select('product_id'))
+                    ->get()
+                    ->keyBy('product_id')
+                : collect();
+
+            $soldByProduct = DB::table('sale_items as si')
+                ->join('sales as s', 's.id', '=', 'si.sale_id')
+                ->where('s.trip_id', $trip->id)
+                ->where('s.status', 'posted')
+                ->groupBy('si.product_id')
+                ->selectRaw('si.product_id, COALESCE(SUM(si.quantity), 0) as sold_qty')
+                ->pluck('sold_qty', 'product_id');
+
+            $reportedDamagesByProduct = DB::table('trip_transit_damages')
+                ->where('trip_id', $trip->id)
+                ->groupBy('product_id')
+                ->selectRaw('product_id, COALESCE(SUM(quantity), 0) as damaged_qty')
+                ->pluck('damaged_qty', 'product_id');
+
+            $latestReconciliation = DB::table('unload_reconciliations')
+                ->where('trip_id', $trip->id)
+                ->orderByDesc('id')
+                ->first();
+
+            $unloadLinesByProduct = $latestReconciliation
+                ? DB::table('unload_lines')
+                    ->where('unload_reconciliation_id', $latestReconciliation->id)
+                    ->get()
+                    ->keyBy('product_id')
+                : collect();
+
+            $serialsByProduct = $location
+                ? DB::table('product_serials')
+                    ->where('inventory_location_id', $location->id)
+                    ->where('status', 'available')
+                    ->get()
+                    ->groupBy('product_id')
+                    ->map(fn ($rows) => $rows->pluck('number')->values()->all())
+                : collect();
+
+            foreach ($trip->manifest as $line) {
+                $pid = (int) $line->product_id;
+                $bal = $balancesByProduct->get($pid);
+                $loadedQty = (float) ($line->quantity ?? 0);
+                $soldQty = (float) ($soldByProduct->get($pid) ?? 0);
+                $vehicleQty = $bal ? max(0.0, (float) $bal->quantity) : max(0.0, $loadedQty - $soldQty);
+                $reportedDamaged = (float) ($reportedDamagesByProduct->get($pid) ?? 0);
+                $unloadLine = $unloadLinesByProduct->get($pid);
+
+                $expectedQty = $unloadLine ? (float) $unloadLine->expected : $vehicleQty;
+                $countedQty = $unloadLine ? (float) $unloadLine->counted : $expectedQty;
+                $damagedQty = $unloadLine ? (float) $unloadLine->damaged : min($expectedQty, $reportedDamaged);
+
+                $unloadingItems[] = [
+                    'product_id' => $pid,
+                    'product' => $line->product,
+                    'loaded_qty' => $loadedQty,
+                    'sold_qty' => $soldQty,
+                    'expected_qty' => $expectedQty,
+                    'counted_qty' => $countedQty,
+                    'damaged_qty' => $damagedQty,
+                    'damage_reason' => $unloadLine?->reason ?? ($reportedDamaged > 0 ? 'Driver reported in-transit damage' : null),
+                    'serials' => $serialsByProduct->get($pid, []),
+                ];
+            }
+
+            if ($location) {
+                $manifestIds = $trip->manifest->pluck('product_id')->map(fn ($idVal) => (int) $idVal)->all();
+                $extraBalances = $location->balances()
+                    ->with('product:id,sku,barcode,name,cash_price,serial_tracked')
+                    ->where('quantity', '>', 0)
+                    ->whereNotIn('product_id', $manifestIds ?: [0])
+                    ->get();
+                foreach ($extraBalances as $eb) {
+                    $pid = (int) $eb->product_id;
+                    $qty = (float) $eb->quantity;
+                    $unloadingItems[] = [
+                        'product_id' => $pid,
+                        'product' => $eb->product,
+                        'loaded_qty' => $qty,
+                        'sold_qty' => (float) ($soldByProduct->get($pid) ?? 0),
+                        'expected_qty' => $qty,
+                        'counted_qty' => $qty,
+                        'damaged_qty' => 0.0,
+                        'damage_reason' => null,
+                        'serials' => $serialsByProduct->get($pid, []),
+                    ];
+                }
+            }
+        }
+
+        return [
+            'trip_id' => $trip->id,
+            'status' => $trip->status,
+            'opening_mileage' => $trip->opening_mileage,
+            'closing_mileage' => $trip->closing_mileage,
+            'sellable_items' => $items,
+            'unloading_items' => $unloadingItems,
+        ];
     }
 
     public function store(Request $r, TripService $service)
