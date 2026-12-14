@@ -114,14 +114,31 @@ class CashTransferController extends Controller
             abort_unless($shift, 404, 'Cash shift not found.');
             abort_unless($shift->status === 'open', 409, 'Cash shift is already closed.');
             $closedAt = now();
+            $multiCashier = DB::table('cash_shifts')
+                ->where('branch_id', $shift->branch_id)
+                ->where(function ($q) use ($shift) {
+                    $q->where('status', 'open')
+                        ->orWhereDate('opened_at', substr((string) $shift->opened_at, 0, 10));
+                })
+                ->distinct('opened_by')
+                ->count('opened_by') > 1;
+
             $cashSales = DB::table('sale_payments as p')->join('sales as s', 's.id', '=', 'p.sale_id')
                 ->where('s.branch_id', $shift->branch_id)->where('s.status', 'posted')->where('p.method', 'cash')
+                ->when($multiCashier, fn ($q) => $q->where('s.created_by', $shift->opened_by))
                 ->whereBetween('p.created_at', [$shift->opened_at, $closedAt])->sum('p.amount');
 
             $installmentDeposits = DB::table('installment_payments as p')
                 ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
                 ->where('a.branch_id', $shift->branch_id)->where('p.method', 'cash')
+                ->when($multiCashier, fn ($q) => $q->where('p.actor_id', $shift->opened_by))
                 ->whereBetween('p.created_at', [$shift->opened_at, $closedAt])->sum('p.amount');
+
+            $repHandoversIn = DB::table('cash_transfers')
+                ->where('branch_id', $shift->branch_id)
+                ->where('type', 'rep_trip_cashier_handover')
+                ->where('status', 'approved')
+                ->whereBetween('approved_at', [$shift->opened_at, $closedAt])->sum('amount');
 
             $cashTransfersOut = DB::table('cash_transfers')
                 ->where('branch_id', $shift->branch_id)
@@ -129,13 +146,21 @@ class CashTransferController extends Controller
                 ->where('status', 'approved')
                 ->whereBetween('created_at', [$shift->opened_at, $closedAt])->sum('amount');
 
+            $cashRefundsOut = DB::table('refunds as r')
+                ->join('sale_returns as sr', 'sr.id', '=', 'r.sale_return_id')
+                ->where('sr.branch_id', $shift->branch_id)
+                ->where('r.method', 'cash')
+                ->when($multiCashier, fn ($q) => $q->where('r.actor_id', $shift->opened_by))
+                ->whereBetween('r.created_at', [$shift->opened_at, $closedAt])->sum('r.amount');
+
             $expensesPaid = DB::table('expenses')
                 ->where('branch_id', $shift->branch_id)
                 ->where('method', 'cash')
                 ->where('status', 'approved')
+                ->when($multiCashier, fn ($q) => $q->where('created_by', $shift->opened_by))
                 ->whereBetween('created_at', [$shift->opened_at, $closedAt])->sum('amount');
 
-            $expected = (float) $shift->opening_float + (float) $cashSales + (float) $installmentDeposits - (float) $cashTransfersOut - (float) $expensesPaid;
+            $expected = (float) $shift->opening_float + (float) $cashSales + (float) $installmentDeposits + (float) $repHandoversIn - (float) $cashTransfersOut - (float) $cashRefundsOut - (float) $expensesPaid;
 
             DB::table('cash_shifts')->where('id', $id)->update([
                 'cash_sales' => $cashSales,
@@ -229,7 +254,14 @@ class CashTransferController extends Controller
             'denominations' => 'nullable|array',
             'notes' => 'nullable|string|max:2000',
             'branch_id' => 'nullable|integer|exists:branches,id',
+            'idempotency_key' => 'nullable|uuid',
         ]);
+        if (! empty($data['idempotency_key'])) {
+            $existing = $this->scopedQuery($request)->where('idempotency_key', $data['idempotency_key'])->first();
+            if ($existing) {
+                return response()->json($existing, 200);
+            }
+        }
         $branchId = $data['branch_id'] ?? $request->user()->branches()->value('branches.id');
         abort_unless($branchId, 422, 'A branch is required for a cash transfer.');
         BranchAccess::ensure($request->user(), (int) $branchId);
@@ -266,6 +298,7 @@ class CashTransferController extends Controller
             'destination_name' => $data['destination_name'],
             'amount' => $data['amount'],
             'reference_number' => $data['reference_number'],
+            'idempotency_key' => $data['idempotency_key'] ?? null,
             'slip_url' => $data['slip_url'] ?? null,
             'slip_name' => $data['slip_name'] ?? null,
             'slip_size' => $data['slip_size'] ?? null,
@@ -327,9 +360,16 @@ class CashTransferController extends Controller
         });
 
         $updated = $this->scopedQuery($request)->where('id', $id)->first();
+        $vaultBalance = (float) $this->scopedQuery($request)
+            ->where('branch_id', $transfer->branch_id)
+            ->where('type', 'cashier_branch_transfer')
+            ->where('status', 'approved')
+            ->sum('amount');
+
         return response()->json([
             'message' => 'Transfer successfully approved and ledger updated.',
             'transfer' => $updated,
+            'branch_vault_balance' => $vaultBalance,
         ]);
     }
 
@@ -373,45 +413,58 @@ class CashTransferController extends Controller
             return $branchIds ? $query->whereIn($col, $branchIds) : $query;
         };
 
-        // Real opening float from active open cash shifts (or latest today shift, 0 if none exist)
+        // Real opening float & period baseline (active open shifts if open, else today)
         $openShiftsQuery = $scope(DB::table('cash_shifts')->where('status', 'open'), $branchIds);
         $openingFloat = (float) $openShiftsQuery->sum('opening_float');
         $hasOpenShifts = $openingFloat > 0 || $scope(DB::table('cash_shifts')->where('status', 'open'), $branchIds)->exists();
-        if (! $hasOpenShifts) {
+        $periodStart = null;
+        if ($hasOpenShifts) {
+            $periodStart = $scope(DB::table('cash_shifts')->where('status', 'open'), $branchIds)->min('opened_at');
+        } else {
             $todayShifts = $scope(
                 DB::table('cash_shifts')->whereDate('opened_at', now()->toDateString()),
                 $branchIds
             );
             $openingFloat = (float) $todayShifts->sum('opening_float');
+            $periodStart = now()->startOfDay()->toDateTimeString();
         }
 
-        // Cash sales in POS (posted sales only)
+        // Cash sales in POS (posted sales only, scoped to current till period)
         $cashSales = (float) DB::table('sale_payments as p')
             ->join('sales as s', 's.id', '=', 'p.sale_id')
             ->where('s.status', 'posted')
             ->where('p.method', 'cash')
+            ->when($periodStart, fn ($q) => $q->where('p.created_at', '>=', $periodStart))
             ->when($branchIds, fn ($q) => $q->whereIn('s.branch_id', $branchIds))
             ->sum('p.amount');
 
-        // Cash installment payments
+        // Cash installment payments (scoped to current till period)
         $installmentCash = (float) DB::table('installment_payments as p')
             ->join('installment_accounts as a', 'a.id', '=', 'p.installment_account_id')
             ->where('p.method', 'cash')
+            ->when($periodStart, fn ($q) => $q->where('p.created_at', '>=', $periodStart))
             ->when($branchIds, fn ($q) => $q->whereIn('a.branch_id', $branchIds))
             ->sum('p.amount');
 
-        // Rep collections handed over to cashier and approved
+        // Rep collections handed over to cashier and approved (scoped to current till period)
         $repHandoverCash = (float) $scope(DB::table('cash_transfers')
             ->where('type', 'rep_trip_cashier_handover')
-            ->where('status', 'approved'), $branchIds)->sum('amount');
+            ->where('status', 'approved')
+            ->when($periodStart, fn ($q) => $q->where('created_at', '>=', $periodStart)), $branchIds)->sum('amount');
 
-        // Outbound bank deposits approved
+        // Outbound bank deposits approved (scoped to current till period)
         $bankDepositsOut = (float) $scope(DB::table('cash_transfers')
             ->where('type', 'cashier_banking')
-            ->where('status', 'approved'), $branchIds)->sum('amount');
+            ->where('status', 'approved')
+            ->when($periodStart, fn ($q) => $q->where('created_at', '>=', $periodStart)), $branchIds)->sum('amount');
 
-        // Outbound branch transfers approved
+        // Outbound branch vault transfers approved (scoped to current till period)
         $branchTransfersOut = (float) $scope(DB::table('cash_transfers')
+            ->where('type', 'cashier_branch_transfer')
+            ->where('status', 'approved')
+            ->when($periodStart, fn ($q) => $q->where('created_at', '>=', $periodStart)), $branchIds)->sum('amount');
+
+        $branchVaultBalance = (float) $scope(DB::table('cash_transfers')
             ->where('type', 'cashier_branch_transfer')
             ->where('status', 'approved'), $branchIds)->sum('amount');
 
@@ -425,14 +478,22 @@ class CashTransferController extends Controller
             $branchIds
         )->count();
 
-        // Approved cash expenses & direct cash deposits paid out from till
+        // Approved cash expenses & cash refunds paid out from till in current period
         $cashExpensesOut = (float) $scope(
-            DB::table('expenses')->where('method', 'cash')->where('status', 'approved'),
+            DB::table('expenses')->where('method', 'cash')->where('status', 'approved')
+                ->when($periodStart, fn ($q) => $q->where('created_at', '>=', $periodStart)),
             $branchIds
         )->sum('amount');
 
+        $cashRefundsOut = (float) DB::table('refunds as r')
+            ->join('sale_returns as sr', 'sr.id', '=', 'r.sale_return_id')
+            ->where('r.method', 'cash')
+            ->when($periodStart, fn ($q) => $q->where('r.created_at', '>=', $periodStart))
+            ->when($branchIds, fn ($q) => $q->whereIn('sr.branch_id', $branchIds))
+            ->sum('r.amount');
+
         // Total cash currently in showroom cashier hand
-        $currentCashInHand = $openingFloat + $cashSales + $installmentCash + $repHandoverCash - $bankDepositsOut - $branchTransfersOut - $cashExpensesOut;
+        $currentCashInHand = $openingFloat + $cashSales + $installmentCash + $repHandoverCash - $bankDepositsOut - $branchTransfersOut - $cashExpensesOut - $cashRefundsOut;
 
         // Build chronological showroom drawer ledger entries from real DB records
         $rawEntries = collect();
@@ -620,6 +681,8 @@ class CashTransferController extends Controller
             'rep_handovers_received' => $repHandoverCash,
             'bank_deposits_sent' => $bankDepositsOut,
             'branch_transfers_sent' => $branchTransfersOut,
+            'branch_vault_balance' => $branchVaultBalance,
+            'cash_refunds_out' => $cashRefundsOut,
             'current_cash_in_hand' => $currentCashInHand,
             'in_transit_cash' => $inTransitCash,
             'active_trips_count' => $activeTripsCount,
