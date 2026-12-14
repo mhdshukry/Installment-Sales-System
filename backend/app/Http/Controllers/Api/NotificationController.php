@@ -456,19 +456,21 @@ class NotificationController extends Controller
         Gate::authorize('sms.configure');
         $row = DB::table('sms_outbox')->where('id', $id)->first();
         abort_unless($row, 404, 'SMS log entry not found.');
+        BranchAccess::ensure($r->user(), (int) $row->branch_id);
 
         $payload = is_string($row->payload) ? json_decode($row->payload, true) : (array) $row->payload;
         $phone = $payload['phone'] ?? DB::table('customers')->where('id', $row->customer_id)->value('phone');
         abort_if(empty($phone), 422, 'No phone number found for this SMS log entry.');
         $message = $payload['message'] ?? $payload['body'] ?? ('Installment365 Notification (' . $row->template . ')');
 
-        $resendRequest = Request::create('/api/v1/sms/test-send', 'POST', [
+        return $this->dispatchOutboxMessage($r, [
             'phone' => (string) $phone,
             'message' => (string) $message,
+            'template' => (string) ($row->template ?: 'custom'),
+            'customer_id' => $row->customer_id,
+            'branch_id' => $row->branch_id,
+            'is_test' => false,
         ]);
-        $resendRequest->setUserResolver(fn () => $r->user());
-
-        return $this->testSend($resendRequest);
     }
 
     public function destroyLog(Request $r, int $id)
@@ -476,6 +478,7 @@ class NotificationController extends Controller
         Gate::authorize('sms.configure');
         $row = DB::table('sms_outbox')->where('id', $id)->first();
         abort_unless($row, 404, 'SMS log entry not found.');
+        BranchAccess::ensure($r->user(), (int) $row->branch_id);
         DB::table('sms_outbox')->where('id', $id)->delete();
         app(AuditService::class)->record($r->user()->id, $row->branch_id, 'sms.log_delete', 'sms_outbox', $id);
 
