@@ -34,7 +34,7 @@ class ReconcileDemoInstallments extends Command
                 $this->line("Account {$account->id}: contract rounding {$delta}");
                 if (! $this->option('apply')) continue;
                 DB::table('receivable_ledger')->insert([
-                    'installment_account_id' => $account->id, 'type' => 'demo_rounding',
+                    'installment_account_id' => $account->id, 'type' => 'rounding_adjustment',
                     'debit' => (float) $delta > 0 ? $delta : '0.00',
                     'credit' => (float) $delta < 0 ? bcsub('0', $delta, 2) : '0.00', 'created_at' => now(),
                 ]);
