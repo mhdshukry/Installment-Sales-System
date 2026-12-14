@@ -102,38 +102,102 @@ class OrderService
                     $payments[] = ['amount' => $deposit->amount, 'method' => $deposit->method, 'external_reference' => $deposit->external_reference ?? $deposit->receipt];
                 }
             }
-            $trackingMap = collect($data['items'] ?? [])->keyBy('product_id');
-            $saleItems = $items->map(function ($i) use ($trackingMap, $order) {
-                $prod = Product::find($i->product_id);
-                $discountPercent = 0;
-                if ($prod && (float) $prod->cash_price > 0 && (float) $i->unit_price < (float) $prod->cash_price) {
-                    $discountPercent = round((((float) $prod->cash_price - (float) $i->unit_price) / (float) $prod->cash_price) * 100, 4);
-                }
-                $line = [
-                    'product_id' => $i->product_id,
-                    'quantity' => $i->quantity,
-                    'discount_percent' => $discountPercent,
-                ];
-                $tracking = $trackingMap->get($i->product_id)['tracking'] ?? null;
-                if ($tracking) {
-                    $line['tracking'] = $tracking;
-                } else {
-                    if ($prod && $prod->serial_tracked) {
+            $targetLocationId = $data['inventory_location_id'] ?? $order->inventory_location_id;
+            $targetCustomerId = $data['customer_id'] ?? $order->customer_id;
+
+            if (! empty($data['items'])) {
+                $orderItemsByProduct = $items->keyBy('product_id');
+                $saleItems = collect($data['items'])->map(function ($reqItem) use ($targetLocationId, $orderItemsByProduct) {
+                    $prodId = (int) $reqItem['product_id'];
+                    $prod = Product::find($prodId);
+                    $storedItem = $orderItemsByProduct->get($prodId);
+                    $qty = $reqItem['quantity'] ?? ($storedItem?->quantity ?? 1);
+                    $defaultDiscount = 0;
+                    if (! isset($reqItem['discount_percent']) && $storedItem && $prod && (float) $prod->cash_price > 0 && (float) $storedItem->unit_price < (float) $prod->cash_price) {
+                        $defaultDiscount = round((((float) $prod->cash_price - (float) $storedItem->unit_price) / (float) $prod->cash_price) * 100, 4);
+                    }
+                    $line = [
+                        'product_id' => $prodId,
+                        'quantity' => $qty,
+                        'discount_percent' => $reqItem['discount_percent'] ?? $defaultDiscount,
+                        'is_free_gift' => ! empty($reqItem['is_free_gift']),
+                        'promotion_id' => $reqItem['promotion_id'] ?? null,
+                        'promotion_code' => $reqItem['promotion_code'] ?? null,
+                    ];
+                    if (! empty($reqItem['batch_id'])) {
+                        $line['batch_id'] = (int) $reqItem['batch_id'];
+                    }
+                    if (! empty($reqItem['batch_number'])) {
+                        $line['batch_number'] = $reqItem['batch_number'];
+                    }
+                    if (! empty($reqItem['tracking'])) {
+                        $line['tracking'] = $reqItem['tracking'];
+                    } elseif ($prod && $prod->serial_tracked) {
                         $available = DB::table('product_serials')
-                            ->where(['inventory_location_id' => $order->inventory_location_id, 'product_id' => $prod->id, 'status' => 'available'])
-                            ->limit((int)$i->quantity)
+                            ->where(['inventory_location_id' => $targetLocationId, 'product_id' => $prod->id, 'status' => 'available'])
+                            ->limit((int) $qty)
                             ->pluck('number')
                             ->all();
-                        if (count($available) === (int)$i->quantity) {
+                        if (count($available) === (int) $qty) {
                             $line['tracking'] = ['serials' => $available];
                         }
                     }
-                }
-                return $line;
-            })->all();
-            $targetLocationId = $data['inventory_location_id'] ?? $order->inventory_location_id;
-            $targetCustomerId = $data['customer_id'] ?? $order->customer_id;
-            $saleData = ['inventory_location_id' => $targetLocationId, 'customer_id' => $targetCustomerId, 'items' => $saleItems, 'payments' => $payments, 'idempotency_key' => $data['idempotency_key']];
+                    return $line;
+                })->all();
+            } else {
+                $saleItems = $items->map(function ($i) use ($targetLocationId) {
+                    $prod = Product::find($i->product_id);
+                    $discountPercent = 0;
+                    if ($prod && (float) $prod->cash_price > 0 && (float) $i->unit_price < (float) $prod->cash_price) {
+                        $discountPercent = round((((float) $prod->cash_price - (float) $i->unit_price) / (float) $prod->cash_price) * 100, 4);
+                    }
+                    $line = [
+                        'product_id' => $i->product_id,
+                        'quantity' => $i->quantity,
+                        'discount_percent' => $discountPercent,
+                    ];
+                    if ($prod && $prod->serial_tracked) {
+                        $available = DB::table('product_serials')
+                            ->where(['inventory_location_id' => $targetLocationId, 'product_id' => $prod->id, 'status' => 'available'])
+                            ->limit((int) $i->quantity)
+                            ->pluck('number')
+                            ->all();
+                        if (count($available) === (int) $i->quantity) {
+                            $line['tracking'] = ['serials' => $available];
+                        }
+                    } elseif ($prod && $prod->batch_tracked) {
+                        $batch = DB::table('product_batches')
+                            ->where('inventory_location_id', $targetLocationId)
+                            ->where('product_id', $prod->id)
+                            ->where('quantity', '>=', $i->quantity)
+                            ->orderBy('expires_on')
+                            ->first();
+                        if ($batch) {
+                            $line['batch_id'] = $batch->id;
+                            $line['batch_number'] = $batch->number;
+                            $line['tracking'] = ['batches' => [['number' => $batch->number, 'quantity' => (string) $i->quantity]]];
+                        }
+                    }
+                    return $line;
+                })->all();
+            }
+
+            $saleData = [
+                'inventory_location_id' => $targetLocationId,
+                'customer_id' => $targetCustomerId,
+                'items' => $saleItems,
+                'payments' => $payments,
+                'idempotency_key' => $data['idempotency_key'],
+            ];
+            if (! empty($data['sale_type'])) {
+                $saleData['sale_type'] = $data['sale_type'];
+            }
+            if (array_key_exists('order_discount', $data) && $data['order_discount'] !== null) {
+                $saleData['order_discount'] = $data['order_discount'];
+            }
+            if (array_key_exists('tax_rate', $data) && $data['tax_rate'] !== null) {
+                $saleData['tax_rate'] = $data['tax_rate'];
+            }
             if (! empty($data['installment_scheme_version_id'])) {
                 $saleData += ['installment_scheme_version_id' => $data['installment_scheme_version_id'], 'first_due_date' => $data['first_due_date']];
                 $saleData['guarantor_ids'] = $data['guarantor_ids'] ?? [];
@@ -188,6 +252,9 @@ class OrderService
                 $updates[$dateField] = $data[$dateField];
             }
 
+            $foreign = $type === 'quotations' ? 'quotation_id' : 'pre_order_id';
+            $itemsTable = $type === 'quotations' ? 'quotation_items' : 'pre_order_items';
+
             if (! empty($data['items'])) {
                 $total = 0;
                 $lines = [];
@@ -202,16 +269,29 @@ class OrderService
                     abort_if($total > 9999999999, 422, 'Order total exceeds the supported transaction limit.');
                     $lines[] = ['product_id' => $product->id, 'quantity' => Decimal::format($qty, 3), 'unit_price' => Decimal::format($unitScaled), 'line_total' => Decimal::format($amount)];
                 }
-                if (! empty($data['discount'])) {
-                    $total = max(0, $total - Decimal::scaled((string) $data['discount']));
+                $discountVal = $data['order_discount'] ?? ($data['discount'] ?? null);
+                if ($discountVal !== null && (float) $discountVal > 0) {
+                    $total = max(0, $total - Decimal::scaled((string) $discountVal));
+                }
+                if ($type === 'quotations' && ! empty($data['apply_vat'])) {
+                    $total += (int) round($total * 0.18);
                 }
                 $updates['total'] = Decimal::format($total);
-                $foreign = $type === 'quotations' ? 'quotation_id' : 'pre_order_id';
-                $itemsTable = $type === 'quotations' ? 'quotation_items' : 'pre_order_items';
                 DB::table($itemsTable)->where($foreign, $id)->delete();
                 foreach ($lines as $line) {
                     DB::table($itemsTable)->insert($line + [$foreign => $id]);
                 }
+            } elseif (array_key_exists('discount', $data) || array_key_exists('order_discount', $data) || array_key_exists('apply_vat', $data)) {
+                $existingTotal = (int) DB::table($itemsTable)
+                    ->where($foreign, $id)
+                    ->get(['line_total'])
+                    ->reduce(fn ($sum, $row) => $sum + Decimal::scaled((string) $row->line_total), 0);
+                $discountVal = $data['order_discount'] ?? ($data['discount'] ?? '0');
+                $total = max(0, $existingTotal - Decimal::scaled((string) $discountVal));
+                if ($type === 'quotations' && ! empty($data['apply_vat'])) {
+                    $total += (int) round($total * 0.18);
+                }
+                $updates['total'] = Decimal::format($total);
             }
 
             DB::table($type)->where('id', $id)->update($updates);
