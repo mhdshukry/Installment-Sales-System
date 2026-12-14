@@ -11,6 +11,8 @@ class Staff extends Model
     protected $fillable = [
         'branch_id',
         'user_id',
+        'vehicle_id',
+        'assigned_vehicle',
         'code',
         'name',
         'designation',
@@ -37,5 +39,10 @@ class Staff extends Model
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function vehicle()
+    {
+        return $this->belongsTo(Vehicle::class);
     }
 }
