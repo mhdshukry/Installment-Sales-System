@@ -827,6 +827,8 @@ class InstallmentController extends Controller
             $adj->justification_category = $payload['category'] ?? 'Economic Hardship';
             $adj->customer_commitment_date = $payload['commitment_date'] ?? substr($adj->created_at, 0, 10);
             $adj->product_name = $adj->product_name ?? 'Installment Item';
+            $adj->payload = $payload;
+            $adj->reschedule_dates_count = is_array($payload['dates'] ?? null) ? count($payload['dates']) : 0;
 
             return $adj;
         });
