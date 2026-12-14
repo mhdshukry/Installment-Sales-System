@@ -138,15 +138,21 @@ class AuthController extends Controller
     public function me(Request $request)
     {
         $user = $request->user();
-        if ($user && ($user->hasRole('Super Administrator') || $user->hasRole('Company Administrator'))) {
-            $allBranchIds = \App\Models\Branch::where('active', true)->pluck('id');
-            if ($allBranchIds->isNotEmpty()) {
+        $activeBranches = null;
+        if ($user && $user->hasRole('Super Administrator')) {
+            $activeBranches = \App\Models\Branch::where('active', true)->orderBy('id')->get();
+        }
+        if ($user && $user->hasRole('Super Administrator') && $activeBranches && $activeBranches->isNotEmpty()) {
+            $allBranchIds = $activeBranches->pluck('id')->all();
+            $existingIds = $user->branches()->pluck('branches.id')->all();
+            if (count(array_diff($allBranchIds, $existingIds)) > 0) {
                 $user->branches()->syncWithoutDetaching($allBranchIds);
             }
         }
         return response()->json([
             'user' => $user->load('branches', 'roles'),
-            'permissions' => $user->getAllPermissions()->pluck('name')
+            'permissions' => $user->getAllPermissions()->pluck('name'),
+            'all_branches' => $activeBranches ?? [],
         ]);
     }
 
