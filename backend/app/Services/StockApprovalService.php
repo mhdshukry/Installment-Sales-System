@@ -24,10 +24,12 @@ class StockApprovalService
             BranchAccess::ensure($actor, $location->branch_id);
             abort_unless($location->type === 'warehouse', 422, 'Adjustments require a warehouse.');
             if (! empty($data['destination_id'])) {
+                Gate::forUser($actor)->authorize('inventory.transfer');
                 $destination = InventoryLocation::findOrFail($data['destination_id']);
                 BranchAccess::ensure($actor, $destination->branch_id);
                 abort_unless($destination->type === 'warehouse', 422, 'Transfers require warehouses.');
             }
+            $this->reserveAndValidatePayload($data);
             $reference = (string) Str::uuid();
             $id = DB::table('stock_adjustment_requests')->insertGetId(['reference' => $reference, 'branch_id' => $location->branch_id, 'created_by' => $actor->id,
                 'payload' => json_encode($data, JSON_THROW_ON_ERROR), 'status' => 'pending', 'created_at' => now(), 'updated_at' => now()]);
@@ -56,6 +58,7 @@ class StockApprovalService
             $products = Product::whereIn('id', $productIds)->get()->keyBy('id');
             $balances = StockBalance::where('inventory_location_id', $location->id)
                 ->whereIn('product_id', $productIds)
+                ->lockForUpdate()
                 ->get()
                 ->keyBy('product_id');
 
@@ -78,6 +81,7 @@ class StockApprovalService
                         'items' => ["Insufficient available stock for {$product->name} ({$product->sku}). Available: {$availUnits}."],
                     ]);
                 }
+                $this->validateTrackingForProposal($product, (int) $location->id, $requested, true, $item['tracking'] ?? []);
             }
 
             $created = [];
@@ -96,6 +100,14 @@ class StockApprovalService
                 ];
                 if (! empty($item['tracking'])) {
                     $subPayload['tracking'] = $item['tracking'];
+                }
+
+                $balance = $balances->get((int) $item['product_id']);
+                if ($balance) {
+                    $requested = Decimal::scaled((string) $item['quantity'], 3);
+                    $balance->update([
+                        'reserved' => Decimal::format(Decimal::scaled($balance->reserved, 3) + $requested, 3),
+                    ]);
                 }
 
                 $reference = (string) Str::uuid();
@@ -143,7 +155,9 @@ class StockApprovalService
             BranchAccess::ensure($actor, $request->branch_id);
             abort_if($request->created_by === $actor->id, 403, 'Maker cannot approve their own stock adjustment.');
             abort_unless($request->status === 'pending', 409, 'Request already processed.');
-            $result = app(StockService::class)->adjust($actor, json_decode($request->payload, true, flags: JSON_THROW_ON_ERROR));
+            $payload = json_decode($request->payload, true, flags: JSON_THROW_ON_ERROR);
+            $this->releaseReservation($payload);
+            $result = app(StockService::class)->adjust($actor, $payload, true);
             DB::table('stock_adjustment_requests')->where('id', $id)->update(['approved_by' => $actor->id, 'status' => 'approved', 'updated_at' => now()]);
 
             return $result + ['request_id' => $id, 'status' => 'approved'];
@@ -154,19 +168,149 @@ class StockApprovalService
     {
         Gate::forUser($actor)->authorize('inventory.approve');
 
-        $request = DB::table('stock_adjustment_requests')->where('id', $id)->lockForUpdate()->first();
-        abort_unless($request, 404);
-        BranchAccess::ensure($actor, $request->branch_id);
-        abort_unless($request->status === 'pending', 409, 'Request already processed.');
+        return DB::transaction(function () use ($actor, $id, $reason) {
+            $request = DB::table('stock_adjustment_requests')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($request, 404);
+            BranchAccess::ensure($actor, $request->branch_id);
+            abort_unless($request->status === 'pending', 409, 'Request already processed.');
 
-        DB::table('stock_adjustment_requests')->where('id', $id)->update([
-            'approved_by' => $actor->id,
-            'status' => 'rejected',
-            'updated_at' => now(),
+            $payload = json_decode($request->payload, true, flags: JSON_THROW_ON_ERROR);
+            $this->releaseReservation($payload);
+
+            DB::table('stock_adjustment_requests')->where('id', $id)->update([
+                'approved_by' => $actor->id,
+                'status' => 'rejected',
+                'updated_at' => now(),
+            ]);
+
+            app(AuditService::class)->record($actor->id, $request->branch_id, 'inventory.reject', 'stock_adjustment', $id, ['reason' => $reason]);
+
+            return ['request_id' => $id, 'status' => 'rejected'];
+        });
+    }
+
+    public function reReserveForUpdate(array $oldPayload, array $newPayload): void
+    {
+        $this->releaseReservation($oldPayload);
+        $this->reserveAndValidatePayload($newPayload);
+    }
+
+    private function requiresOutboundReservation(array $payload): bool
+    {
+        return ! empty($payload['destination_id']) || ($payload['direction'] ?? 'out') === 'out';
+    }
+
+    private function reserveAndValidatePayload(array $payload): void
+    {
+        $product = Product::findOrFail((int) $payload['product_id']);
+        if (! $product->active) {
+            throw ValidationException::withMessages(['product_id' => 'Product is inactive.']);
+        }
+        $isOutbound = $this->requiresOutboundReservation($payload);
+        $requested = Decimal::scaled((string) $payload['quantity'], 3);
+        $locationId = (int) $payload['location_id'];
+
+        $this->validateTrackingForProposal($product, $locationId, $requested, $isOutbound, $payload['tracking'] ?? []);
+
+        if (! $isOutbound) {
+            return;
+        }
+
+        $balance = StockBalance::firstOrCreate([
+            'inventory_location_id' => $locationId,
+            'product_id' => $product->id,
         ]);
+        $balance = StockBalance::whereKey($balance->id)->lockForUpdate()->firstOrFail();
+        $available = Decimal::scaled($balance->quantity, 3) - Decimal::scaled($balance->reserved, 3) - Decimal::scaled($balance->quarantined, 3);
+        if ($requested <= 0 || $requested > $available) {
+            $availUnits = number_format(max(0, $available) / 1000, 3, '.', '');
+            throw ValidationException::withMessages([
+                'quantity' => ["Insufficient available stock for {$product->name} ({$product->sku}). Available: {$availUnits}."],
+            ]);
+        }
 
-        app(AuditService::class)->record($actor->id, $request->branch_id, 'inventory.reject', 'stock_adjustment', $id, ['reason' => $reason]);
+        $balance->update([
+            'reserved' => Decimal::format(Decimal::scaled($balance->reserved, 3) + $requested, 3),
+        ]);
+    }
 
-        return ['request_id' => $id, 'status' => 'rejected'];
+    private function releaseReservation(array $payload): void
+    {
+        if (! $this->requiresOutboundReservation($payload)) {
+            return;
+        }
+        $locationId = (int) ($payload['location_id'] ?? 0);
+        $productId = (int) ($payload['product_id'] ?? 0);
+        if (! $locationId || ! $productId) {
+            return;
+        }
+        $balance = StockBalance::where('inventory_location_id', $locationId)
+            ->where('product_id', $productId)
+            ->lockForUpdate()
+            ->first();
+        if (! $balance) {
+            return;
+        }
+        $requested = Decimal::scaled((string) ($payload['quantity'] ?? 0), 3);
+        $nextReserved = max(0, Decimal::scaled($balance->reserved, 3) - $requested);
+        $balance->update(['reserved' => Decimal::format($nextReserved, 3)]);
+    }
+
+    private function validateTrackingForProposal(Product $product, int $locationId, int $requestedScaled, bool $isOutbound, array $tracking): void
+    {
+        if ($product->serial_tracked) {
+            $serials = $tracking['serials'] ?? [];
+            if ($requestedScaled % 1000 !== 0 || count($serials) !== intdiv($requestedScaled, 1000) || count(array_unique($serials)) !== count($serials)) {
+                throw ValidationException::withMessages([
+                    'tracking' => ["{$product->name} ({$product->sku}) requires one unique serial number per unit."],
+                ]);
+            }
+            if ($isOutbound && $serials !== []) {
+                $existingCount = DB::table('product_serials')
+                    ->where('product_id', $product->id)
+                    ->where('inventory_location_id', $locationId)
+                    ->where('status', 'available')
+                    ->whereIn('number', $serials)
+                    ->count();
+                if ($existingCount !== count($serials)) {
+                    throw ValidationException::withMessages([
+                        'tracking' => ["One or more selected serials for {$product->name} are unavailable at origin location."],
+                    ]);
+                }
+            }
+        } elseif ($product->batch_tracked) {
+            $batches = $tracking['batches'] ?? [];
+            $sum = 0;
+            $seen = [];
+            foreach ($batches as $entry) {
+                $num = (string) ($entry['number'] ?? '');
+                $qtyScaled = Decimal::scaled((string) ($entry['quantity'] ?? 0), 3);
+                if ($num === '' || $qtyScaled <= 0 || in_array($num, $seen, true)) {
+                    throw ValidationException::withMessages([
+                        'tracking' => ["Batch allocations for {$product->name} must be positive and unique."],
+                    ]);
+                }
+                $seen[] = $num;
+                $sum += $qtyScaled;
+                if ($isOutbound) {
+                    $batchAvail = DB::table('batch_balances as bb')
+                        ->join('product_batches as pb', 'pb.id', '=', 'bb.product_batch_id')
+                        ->where('pb.product_id', $product->id)
+                        ->where('pb.number', $num)
+                        ->where('bb.inventory_location_id', $locationId)
+                        ->value('bb.quantity');
+                    if (Decimal::scaled((string) ($batchAvail ?? 0), 3) < $qtyScaled) {
+                        throw ValidationException::withMessages([
+                            'tracking' => ["Insufficient stock in batch {$num} for {$product->name}."],
+                        ]);
+                    }
+                }
+            }
+            if ($sum !== $requestedScaled) {
+                throw ValidationException::withMessages([
+                    'tracking' => ["Batch allocations for {$product->name} must equal the movement quantity."],
+                ]);
+            }
+        }
     }
 }
