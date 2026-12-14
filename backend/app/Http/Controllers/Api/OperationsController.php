@@ -13,6 +13,7 @@ use App\Support\Decimal;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class OperationsController extends Controller
@@ -188,17 +189,15 @@ class OperationsController extends Controller
             }
         }
 
-        // Resolve receipt file upload if present
+        // Resolve receipt file upload privately if present
         $receiptUrl = $r->input('receipt_url');
         if ($r->hasFile('receipt')) {
+            $r->validate(['receipt' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240']);
             $file = $r->file('receipt');
-            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
-            $destDir = public_path('receipts');
-            if (!file_exists($destDir)) {
-                @mkdir($destDir, 0755, true);
-            }
-            $file->move($destDir, $filename);
-            $receiptUrl = '/receipts/' . $filename;
+            $ext = strtolower($file->extension() ?: $file->getClientOriginalExtension() ?: 'bin');
+            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $ext;
+            Storage::disk('local')->putFileAs('expense-receipts', $file, $filename);
+            $receiptUrl = '/api/v1/expenses/receipts/' . $filename;
             $r->merge(['receipt_url' => $receiptUrl]);
         }
 
@@ -327,16 +326,18 @@ class OperationsController extends Controller
 
         if ($r->hasFile('receipt')) {
             $r->validate(['receipt' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240']);
+            $this->deleteStoredReceipt($expense->receipt_url ?? null);
             $file = $r->file('receipt');
-            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
-            $destDir = public_path('receipts');
-            if (! file_exists($destDir)) {
-                @mkdir($destDir, 0755, true);
-            }
-            $file->move($destDir, $filename);
-            $updates['receipt_url'] = '/receipts/' . $filename;
+            $ext = strtolower($file->extension() ?: $file->getClientOriginalExtension() ?: 'bin');
+            $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $ext;
+            Storage::disk('local')->putFileAs('expense-receipts', $file, $filename);
+            $updates['receipt_url'] = '/api/v1/expenses/receipts/' . $filename;
         } elseif ($r->has('receipt_url')) {
-            $updates['receipt_url'] = $validated['receipt_url'] ?? null;
+            $nextUrl = $validated['receipt_url'] ?? null;
+            if ($nextUrl !== ($expense->receipt_url ?? null)) {
+                $this->deleteStoredReceipt($expense->receipt_url ?? null);
+            }
+            $updates['receipt_url'] = $nextUrl;
         }
 
         if (! empty($updates)) {
@@ -355,17 +356,56 @@ class OperationsController extends Controller
         ]);
 
         $file = $r->file('receipt');
-        $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $file->getClientOriginalExtension();
-        $destDir = public_path('receipts');
-        if (!file_exists($destDir)) {
-            @mkdir($destDir, 0755, true);
-        }
-        $file->move($destDir, $filename);
+        $ext = strtolower($file->extension() ?: $file->getClientOriginalExtension() ?: 'bin');
+        $filename = 'receipt_' . time() . '_' . Str::random(8) . '.' . $ext;
+        Storage::disk('local')->putFileAs('expense-receipts', $file, $filename);
 
         return response()->json([
-            'url' => '/receipts/' . $filename,
+            'url' => '/api/v1/expenses/receipts/' . $filename,
             'filename' => $file->getClientOriginalName(),
         ], 201);
+    }
+
+    public function showReceipt(Request $r, string $filename)
+    {
+        Gate::authorize('expenses.view');
+        if (! preg_match('/^[A-Za-z0-9_]+\.(png|jpe?g|webp|pdf)$/i', $filename)) {
+            abort(404);
+        }
+
+        $relativePath = 'expense-receipts/' . $filename;
+        if (Storage::disk('local')->exists($relativePath)) {
+            return Storage::disk('local')->response($relativePath, $filename);
+        }
+
+        $legacyPath = public_path('receipts/' . $filename);
+        if (is_file($legacyPath)) {
+            return response()->file($legacyPath);
+        }
+
+        abort(404);
+    }
+
+    private function deleteStoredReceipt(?string $receiptUrl): void
+    {
+        if (! $receiptUrl) {
+            return;
+        }
+        $apiPrefix = '/api/v1/expenses/receipts/';
+        if (str_starts_with($receiptUrl, $apiPrefix)) {
+            $name = basename(substr($receiptUrl, strlen($apiPrefix)));
+            if (preg_match('/^[A-Za-z0-9_]+\.(png|jpe?g|webp|pdf)$/i', $name)) {
+                Storage::disk('local')->delete('expense-receipts/' . $name);
+            }
+            return;
+        }
+        if (str_starts_with($receiptUrl, '/receipts/')) {
+            $name = basename($receiptUrl);
+            $path = public_path('receipts/' . $name);
+            if (preg_match('/^[A-Za-z0-9_]+\.(png|jpe?g|webp|pdf)$/i', $name) && is_file($path)) {
+                @unlink($path);
+            }
+        }
     }
 
     public function deleteExpense(Request $r, int $id)
@@ -376,8 +416,32 @@ class OperationsController extends Controller
         BranchAccess::ensure($r->user(), $expense->branch_id);
         abort_unless($expense->status === 'pending', 409, 'Approved expenses are immutable; use a reversal workflow.');
 
+        $this->deleteStoredReceipt($expense->receipt_url ?? null);
         DB::table('expenses')->where('id', $id)->delete();
         return response()->json(['message' => 'Expense deleted successfully']);
+    }
+
+    public function reverseExpense(Request $r, int $id)
+    {
+        Gate::authorize('expenses.approve');
+        $data = $r->validate(['reason' => 'required|string|min:3|max:1000']);
+
+        return DB::transaction(function () use ($r, $id, $data) {
+            $row = $this->scoped($r, 'expenses')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($row, 404, 'Expense not found');
+            abort_unless($row->status === 'approved', 409, 'Only approved expenses can be reversed.');
+
+            DB::table('expenses')->where('id', $id)->update([
+                'status' => 'reversed',
+                'reversed_by' => $r->user()->id,
+                'reversed_at' => now(),
+                'reversal_reason' => $data['reason'],
+                'updated_at' => now(),
+            ]);
+            app(AuditService::class)->record($r->user()->id, $row->branch_id, 'expenses.reverse', 'expense', $id, ['reason' => $data['reason']]);
+
+            return response()->json(DB::table('expenses')->find($id));
+        });
     }
 
     public function approveExpense(Request $r, int $id, IdempotencyService $keys)
