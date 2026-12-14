@@ -55,7 +55,12 @@ class RouteOperationsController extends Controller
         Gate::authorize('routes.update');
         $record = DeliveryRoute::findOrFail($route);
         BranchAccess::ensure($r->user(), $record->branch_id);
-        $data = $r->validate(['customer_ids' => 'present|array|max:1000', 'customer_ids.*' => 'integer|distinct|exists:customers,id']);
+        $data = $r->validate([
+            'customer_ids' => 'present|array|max:1000',
+            'customer_ids.*' => 'integer|distinct|exists:customers,id',
+            'stop_ids' => 'sometimes|array',
+            'stop_ids.*' => 'nullable|string|max:64',
+        ]);
         foreach ($data['customer_ids'] as $id) {
             abort_unless(Customer::findOrFail($id)->branch_id === $record->branch_id, 422, 'Customer is outside the route branch.');
         }
@@ -64,8 +69,15 @@ class RouteOperationsController extends Controller
             DeliveryRoute::whereKey($record->id)->lockForUpdate()->firstOrFail();
             abort_if(Trip::where('route_id', $record->id)->whereNotNull('active_vehicle_id')->exists(), 409, 'Cannot change stops while this route has an active trip.');
             DB::table('route_stops')->where('route_id', $record->id)->delete();
+            $stopIds = $data['stop_ids'] ?? [];
             foreach ($data['customer_ids'] as $i => $id) {
-                DB::table('route_stops')->insert(['route_id' => $record->id, 'customer_id' => $id, 'sequence' => $i + 1]);
+                $stopKey = $stopIds[$id] ?? ($stopIds[(string) $id] ?? ($stopIds[$i] ?? null));
+                DB::table('route_stops')->insert([
+                    'route_id' => $record->id,
+                    'stop_id' => $stopKey !== null ? (string) $stopKey : null,
+                    'customer_id' => $id,
+                    'sequence' => $i + 1,
+                ]);
             }
             app(AuditService::class)->record($r->user()->id, $record->branch_id, 'routes.stops', 'route', $record->id);
 
