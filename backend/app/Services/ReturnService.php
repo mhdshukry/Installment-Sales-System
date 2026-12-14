@@ -129,13 +129,14 @@ class ReturnService
             if (isset($data['inspection_checklist'])) {
                 $insertData['inspection_checklist'] = is_array($data['inspection_checklist']) ? json_encode($data['inspection_checklist']) : $data['inspection_checklist'];
             }
-            if (isset($data['restocking_fee'])) {
-                $insertData['restocking_fee'] = Decimal::format((string) $data['restocking_fee']);
-            }
+            $restockingScaled = isset($data['restocking_fee']) ? Decimal::scaled((string) $data['restocking_fee']) : 0;
+            $insertData['restocking_fee'] = Decimal::format($restockingScaled);
             if (isset($data['net_refund_payable'])) {
-                $insertData['net_refund_payable'] = Decimal::format((string) $data['net_refund_payable']);
+                $netScaled = Decimal::scaled((string) $data['net_refund_payable']);
+                $insertData['net_refund_payable'] = Decimal::format($netScaled);
             } else {
-                $insertData['net_refund_payable'] = Decimal::format($total - ($data['restocking_fee'] ?? 0));
+                $netScaled = max(0, $total - $restockingScaled);
+                $insertData['net_refund_payable'] = Decimal::format($netScaled);
             }
             $id = DB::table('sale_returns')->insertGetId($insertData);
             foreach ($lines as $line) {
@@ -165,47 +166,118 @@ class ReturnService
             $sale = Sale::findOrFail($return->sale_id);
             $installmentAccount = InstallmentAccount::where('sale_id', $sale->id)->first();
             $reference = (string) Str::uuid();
+            $effectiveRefundScaled = $return->net_refund_payable !== null
+                ? Decimal::scaled((string) $return->net_refund_payable)
+                : Decimal::scaled((string) $return->refund_total);
 
             if ($installmentAccount) {
-                // Post reversing credit entry into receivable_ledger to deduct customer's outstanding balance
-                DB::table('receivable_ledger')->insert([
-                    'installment_account_id' => $installmentAccount->id,
-                    'debit' => '0.00',
-                    'credit' => $return->refund_total,
-                    'type' => 'waiver',
-                    'created_at' => now(),
-                ]);
+                $outstandingRaw = (string) (DB::table('receivable_ledger')
+                    ->where('installment_account_id', $installmentAccount->id)
+                    ->selectRaw('COALESCE(SUM(debit - credit), 0) AS balance')
+                    ->value('balance') ?? '0');
+                $outstandingScaled = max(0, Decimal::scaled($outstandingRaw));
+                $ledgerCreditScaled = min($effectiveRefundScaled, $outstandingScaled);
 
-                // Check remaining balance
+                if ($ledgerCreditScaled > 0) {
+                    // Create an approved installment_adjustment + schedule_adjustments so v_installment_schedule_balances reflects the return credit
+                    $remainingToOffset = $ledgerCreditScaled;
+                    $schedules = DB::table('v_installment_schedule_balances')
+                        ->where('installment_account_id', $installmentAccount->id)
+                        ->orderByDesc('number')
+                        ->get();
+
+                    $adjustmentLines = [];
+                    foreach ($schedules as $sched) {
+                        if ($remainingToOffset <= 0) {
+                            break;
+                        }
+                        $pDue = max(0, Decimal::scaled((string) ($sched->principal ?? 0)) - Decimal::scaled((string) ($sched->principal_paid ?? 0)));
+                        $iDue = max(0, Decimal::scaled((string) ($sched->interest ?? 0)) - Decimal::scaled((string) ($sched->interest_paid ?? 0)));
+                        $schedRem = $pDue + $iDue;
+                        if ($schedRem <= 0) {
+                            continue;
+                        }
+                        $apply = min($remainingToOffset, $schedRem);
+                        $interestCredit = min($apply, $iDue);
+                        $principalCredit = min($apply - $interestCredit, $pDue);
+
+                        if ($principalCredit > 0 || $interestCredit > 0) {
+                            $adjustmentLines[] = [
+                                'installment_schedule_id' => $sched->schedule_id,
+                                'principal_credit' => Decimal::format($principalCredit),
+                                'interest_credit' => Decimal::format($interestCredit),
+                            ];
+                        }
+                        $remainingToOffset -= ($principalCredit + $interestCredit);
+                    }
+
+                    $adjustmentId = DB::table('installment_adjustments')->insertGetId([
+                        'installment_account_id' => $installmentAccount->id,
+                        'created_by' => $return->created_by,
+                        'approved_by' => $actor->id,
+                        'type' => 'waiver',
+                        'payload' => json_encode(['sale_return_id' => $id, 'amount' => Decimal::format($ledgerCreditScaled)]),
+                        'basis_hash' => hash('sha256', 'return:'.$id.':'.$installmentAccount->id.':'.$ledgerCreditScaled),
+                        'status' => 'approved',
+                        'reason' => 'Approved merchandise return #'.$id,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+
+                    foreach ($adjustmentLines as $adjLine) {
+                        DB::table('schedule_adjustments')->insert($adjLine + [
+                            'installment_adjustment_id' => $adjustmentId,
+                        ]);
+                    }
+
+                    DB::table('receivable_ledger')->insert([
+                        'installment_account_id' => $installmentAccount->id,
+                        'installment_adjustment_id' => $adjustmentId,
+                        'debit' => '0.00',
+                        'credit' => Decimal::format($ledgerCreditScaled),
+                        'type' => 'return',
+                        'created_at' => now(),
+                    ]);
+                }
+
                 $remainingBal = DB::table('receivable_ledger')
                     ->where('installment_account_id', $installmentAccount->id)
-                    ->selectRaw('COALESCE(SUM(debit-credit),0) AS balance')
+                    ->selectRaw('COALESCE(SUM(debit - credit), 0) AS balance')
                     ->value('balance');
 
-                if ((float) $remainingBal <= 0) {
+                if (Decimal::scaled((string) ($remainingBal ?? '0')) <= 0) {
                     $installmentAccount->update(['status' => 'settled']);
                 }
 
-                $depositPaid = $sale->payments()->sum('amount');
-                $refundCashAmount = min((float) $return->refund_total, (float) $depositPaid);
-                DB::table('refunds')->insert([
-                    'reference' => $reference,
-                    'sale_return_id' => $id,
-                    'actor_id' => $actor->id,
-                    'amount' => Decimal::format($refundCashAmount),
-                    'method' => $data['method'] ?? 'cash',
-                    'external_reference' => $data['external_reference'] ?? null,
-                    'created_at' => now(),
-                ]);
+                $excessScaled = max(0, $effectiveRefundScaled - $ledgerCreditScaled);
+                if ($excessScaled > 0) {
+                    $depositPaidScaled = Decimal::scaled((string) ($sale->payments()->sum('amount') ?? '0'));
+                    $installmentsPaidScaled = Decimal::scaled((string) (DB::table('installment_payments')
+                        ->where('installment_account_id', $installmentAccount->id)
+                        ->sum('amount') ?? '0'));
+                    $refundCashScaled = min($excessScaled, $depositPaidScaled + $installmentsPaidScaled);
+
+                    if ($refundCashScaled > 0) {
+                        DB::table('refunds')->insert([
+                            'reference' => $reference,
+                            'sale_return_id' => $id,
+                            'actor_id' => $actor->id,
+                            'amount' => Decimal::format($refundCashScaled),
+                            'method' => $data['method'] ?? 'cash',
+                            'external_reference' => $data['external_reference'] ?? null,
+                            'created_at' => now(),
+                        ]);
+                    }
+                }
             } else {
-                // Cash sales refund
-                $methods = $sale->payments()->pluck('method')->unique();
-                abort_unless($methods->count() === 1 && $methods->first() === $data['method'], 422, 'Refund must use the original single payment method.');
+                // Cash or split-payment sales refund
+                $methods = $sale->payments()->pluck('method')->unique()->values();
+                abort_unless($methods->contains($data['method']), 422, 'Refund must use an original sale payment method.');
                 DB::table('refunds')->insert([
                     'reference' => $reference,
                     'sale_return_id' => $id,
                     'actor_id' => $actor->id,
-                    'amount' => $return->refund_total,
+                    'amount' => Decimal::format($effectiveRefundScaled),
                     'method' => $data['method'],
                     'external_reference' => $data['external_reference'] ?? null,
                     'created_at' => now(),
