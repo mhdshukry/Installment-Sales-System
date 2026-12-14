@@ -60,7 +60,7 @@ class ResourceController extends Controller
             }
         }
         if ($resource === 'products') {
-            $query->with(['category', 'brand', 'variantRecord.parent'])->withCount('variants');
+            $query->with(['category', 'brand', 'taxRate', 'variantRecord.parent'])->withCount('variants');
         }
         if (in_array($resource, ['categories', 'brands'])) {
             $query->withCount('products');
@@ -68,7 +68,7 @@ class ResourceController extends Controller
         if ($resource === 'vehicles') {
             $query->with(['branch', 'location']);
         }
-        if (in_array($resource, ['warehouses', 'suppliers', 'customers'])) {
+        if (in_array($resource, ['warehouses', 'suppliers', 'customers', 'routes'])) {
             $query->with('branch');
         }
         if ($resource === 'staff') {
@@ -116,7 +116,13 @@ class ResourceController extends Controller
             }
         }
 
+        if ($resource === 'staff') {
+            $query->with(['branch:id,name,code', 'vehicle:id,registration_number']);
+        }
         $records = $query->orderBy('id')->paginate($r->integer('per_page', 25));
+        if ($resource === 'staff') {
+            $this->applyStaffMetrics($records->getCollection());
+        }
         if ($resource === 'customers') {
             $this->applyCustomerMetrics($records->getCollection());
             $records->getCollection()->each->makeVisible(['monthly_income', 'credit_limit', 'credit_score']);
@@ -145,6 +151,10 @@ class ResourceController extends Controller
     public function show(Request $r, string $resource, int $id)
     {
         $record = $this->query($r, $resource, 'view')->findOrFail($id);
+        if ($resource === 'staff') {
+            $record->load(['branch:id,name,code', 'vehicle:id,registration_number']);
+            $this->applyStaffMetrics([$record]);
+        }
         if ($resource === 'customers') {
             $this->applyCustomerMetrics([$record]);
             $record->makeVisible(['monthly_income', 'credit_limit', 'credit_score']);
@@ -154,6 +164,7 @@ class ResourceController extends Controller
         }
         if ($resource === 'products') {
             $this->applyScopedProductMetrics($r, [$record]);
+            $record->has_stock_movements = DB::table('stock_movements')->where('product_id', $record->id)->exists();
             $user = $r->user();
             $canViewCost = $user && (
                 $user->hasRole('Super Administrator')
@@ -168,6 +179,40 @@ class ResourceController extends Controller
         }
 
         return $record;
+    }
+
+    private function applyStaffMetrics(iterable $staffList): void
+    {
+        $items = collect($staffList)->filter()->values();
+        if ($items->isEmpty()) {
+            return;
+        }
+
+        $staffIds = $items->pluck('id')->all();
+        $wallets = DB::table('v_staff_wallet_balances')
+            ->whereIn('staff_id', $staffIds)
+            ->pluck('balance', 'staff_id');
+
+        $userIds = $items->pluck('user_id')->filter()->unique()->values()->all();
+        $monthSales = collect();
+        if ($userIds !== []) {
+            $monthStart = now()->startOfMonth()->toDateTimeString();
+            $monthSales = DB::table('sales')
+                ->whereIn('created_by', $userIds)
+                ->where('status', 'posted')
+                ->where('created_at', '>=', $monthStart)
+                ->groupBy('created_by')
+                ->selectRaw('created_by, COALESCE(SUM(total), 0) as total_sales')
+                ->pluck('total_sales', 'created_by');
+        }
+
+        foreach ($items as $member) {
+            $member->setAttribute('wallet_balance', (float) ($wallets->get($member->id) ?? 0));
+            $member->setAttribute('current_month_sales', $member->user_id ? (float) ($monthSales->get($member->user_id) ?? 0) : 0.0);
+            if ($member->vehicle && empty($member->assigned_vehicle)) {
+                $member->setAttribute('assigned_vehicle', $member->vehicle->registration_number);
+            }
+        }
     }
 
     private function applyCustomerMetrics(iterable $customers): void
@@ -277,6 +322,23 @@ class ResourceController extends Controller
         return DB::transaction(function () use ($r, $resource, $id, $audit, $query) {
             $record = $query->lockForUpdate()->findOrFail($id);
 
+            if ($resource === 'customers') {
+                $hasOpenAccount = DB::table('installment_accounts')
+                    ->where('customer_id', $record->id)
+                    ->whereNotIn('status', ['settled', 'closed'])
+                    ->exists();
+                abort_if($hasOpenAccount, 422, 'Cannot archive customer while they have active or overdue installment contracts.');
+            }
+
+            if ($resource === 'guarantors') {
+                $hasOpenGuaranteed = DB::table('installment_account_guarantor as iag')
+                    ->join('installment_accounts as ia', 'ia.id', '=', 'iag.installment_account_id')
+                    ->where('iag.guarantor_id', $record->id)
+                    ->whereNotIn('ia.status', ['settled', 'closed'])
+                    ->exists();
+                abort_if($hasOpenGuaranteed, 422, 'Cannot archive guarantor while they guarantee active or overdue installment contracts.');
+            }
+
             if ($resource === 'promotions' || $r->boolean('force')) {
                 $record->delete();
             } elseif (in_array($resource, ['categories', 'brands'], true)) {
@@ -306,7 +368,11 @@ class ResourceController extends Controller
         return DB::transaction(function () use ($r, $resource, $id, $audit, $query, $data) {
             $record = $id ? $query->lockForUpdate()->findOrFail($id) : $query->getModel()->newInstance();
             if ($resource === 'routes' && $id && array_key_exists('planning', $data)) {
-                abort_if(\App\Models\Trip::where('route_id', $id)->whereNotNull('active_vehicle_id')->exists(), 409, 'Cannot change route planning while this route has an active trip.');
+                $incomingPlanning = $data['planning'];
+                $existingPlanning = $record->planning;
+                if ($incomingPlanning !== $existingPlanning) {
+                    abort_if(\App\Models\Trip::where('route_id', $id)->whereNotNull('active_vehicle_id')->exists(), 409, 'Cannot change route planning while this route has an active trip.');
+                }
             }
             if ($id && isset($data['branch_id']) && $resource !== 'promotions') {
                 abort_unless($record->branch_id === (int) $data['branch_id'], 422, 'Branch reassignment requires a transfer workflow.');
@@ -329,6 +395,9 @@ class ResourceController extends Controller
                 if (!$canViewCost && $id) {
                     unset($data['cost_price']);
                 }
+            }
+            if ($resource === 'customers' && ! $id && trim((string) ($data['code'] ?? '')) === '') {
+                $data['code'] = app(\App\Services\DocumentNumberService::class)->next((int) $data['branch_id'], 'CUST');
             }
             $record->fill($data)->save();
             if ($resource === 'branches' && ! $id && ! $r->user()->hasRole('Super Administrator')) {
@@ -358,16 +427,33 @@ class ResourceController extends Controller
                     abort_unless($deltaScaled % 1000 === 0, 422, 'Serialized stock quantity must be a whole number.');
                     $unitCount = intdiv($deltaScaled, 1000);
                     $supplied = array_values(array_filter(array_map('trim', (array) $r->input('serials', [])), fn ($s) => $s !== ''));
-                    $prefix = 'SN-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM');
-                    while (count($supplied) < $unitCount) {
-                        $supplied[] = $prefix . '-' . strtoupper(\Illuminate\Support\Str::random(6));
+                    if (count($supplied) < $unitCount) {
+                        abort_unless(
+                            $r->boolean('auto_generate_serials'),
+                            422,
+                            "Opening stock requires {$unitCount} explicit serial number(s) for serial-tracked items (or opt in to auto_generate_serials)."
+                        );
+                        $prefix = 'SN-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM');
+                        while (count($supplied) < $unitCount) {
+                            $supplied[] = $prefix . '-' . strtoupper(\Illuminate\Support\Str::random(6));
+                        }
                     }
                     $trackingPayload = ['serials' => array_slice($supplied, 0, $unitCount)];
                 } elseif ($record->batch_tracked) {
+                    $batchNo = trim((string) $r->input('batch_number', ''));
+                    if ($batchNo === '') {
+                        abort_unless(
+                            $r->boolean('auto_generate_batch'),
+                            422,
+                            'Opening stock for batch-tracked items requires a batch_number (or opt in to auto_generate_batch).'
+                        );
+                        $batchNo = 'LOT-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM') . '-' . now()->format('Ymd');
+                    }
                     $trackingPayload = [
                         'batches' => [[
-                            'number' => 'LOT-' . (preg_replace('/[^A-Z0-9]/', '', strtoupper($record->sku)) ?: 'ITEM') . '-' . now()->format('Ymd'),
+                            'number' => $batchNo,
                             'quantity' => \App\Support\Decimal::format($deltaScaled, 3),
+                            'expires_on' => $r->input('batch_expires_on') ?: null,
                         ]],
                     ];
                 }
