@@ -141,6 +141,42 @@ class BackupController extends Controller
         return $disk->download($path, $record->filename, ['X-Backup-SHA256' => $record->sha256]);
     }
 
+    public function restore(Request $request, string $backupId, AuditService $audit)
+    {
+        Gate::authorize('backups.purge');
+        $request->validate([
+            'confirm_restore' => 'required|accepted',
+        ]);
+
+        $record = \DB::table('backup_records')->where('backup_id', $backupId)->firstOrFail();
+        $path = config('backup.directory') . '/' . $record->filename;
+        $disk = Storage::disk($record->disk);
+        abort_unless($disk->exists($path), 404, 'Backup file is missing.');
+
+        $hash = hash_file('sha256', $disk->path($path));
+        abort_unless(hash_equals($record->sha256, $hash), 422, 'Backup checksum verification failed; restore aborted.');
+
+        $exit = Artisan::call('backup:restore', [
+            'backup_id' => $backupId,
+            '--force' => true,
+            '--actor' => $request->user()->id,
+        ]);
+        $output = trim(Artisan::output());
+        abort_unless($exit === 0, 422, $output !== '' ? $output : 'Database restoration failed.');
+
+        $audit->record($request->user()->id, null, 'backups.restore', 'backup', $backupId, [
+            'filename' => $record->filename,
+            'sha256' => $hash,
+        ]);
+
+        return response()->json([
+            'backup_id' => $backupId,
+            'status' => 'restored',
+            'filename' => $record->filename,
+            'message' => 'Database restored successfully from backup snapshot.',
+        ]);
+    }
+
     public function purge(Request $request, AuditService $audit)
     {
         Gate::authorize('backups.purge');
