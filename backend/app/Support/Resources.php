@@ -43,7 +43,9 @@ class Resources
         $reqArr = $id ? ['sometimes', 'required'] : ['required'];
         $rules = ['name' => "$req|string|max:255", 'active' => 'sometimes|boolean'];
         if (in_array($resource, ['branches', 'warehouses', 'customers', 'suppliers', 'routes', 'staff'])) {
-            $rules['code'] = [...$reqArr, 'string', 'max:30', $unique('code')];
+            $rules['code'] = $resource === 'customers' && ! $id
+                ? ['sometimes', 'nullable', 'string', 'max:30', $unique('code')]
+                : [...$reqArr, 'string', 'max:30', $unique('code')];
         }
         if (self::definitions()[$resource][2]) {
             $rules['branch_id'] = "$req|integer|exists:branches,id";
@@ -108,6 +110,7 @@ class Resources
                 'manager_name' => 'nullable|string|max:255',
             ],
             'warehouses' => $rules + [
+                'warehouse_type' => 'nullable|string|in:central_hub,branch_store',
                 'manager' => 'nullable|string|max:255',
                 'phone' => 'nullable|string|max:40',
                 'email' => 'nullable|email|max:255',
@@ -170,10 +173,12 @@ class Resources
                 'employer' => 'nullable|string|max:255', 'designation' => 'nullable|string|max:120', 'employment_type' => 'nullable|string|max:60', 'monthly_income' => 'nullable|numeric|min:0|max:9999999999.99',
                 'guarantor_name' => 'nullable|string|max:255', 'guarantor_nic' => 'nullable|string|max:40',
                 'guarantor_phone' => 'nullable|string|max:30', 'guarantor_relation' => 'nullable|string|max:255', 'guarantor_address' => 'nullable|string|max:2000', 'notes' => 'nullable|string|max:4000'],
-            'products' => $rules + ['sku' => [...$reqArr, 'string', 'max:60', $unique('sku')], 'barcode' => ['nullable', 'string', 'max:80', $unique('barcode')], 'model_number' => 'nullable|string|max:120', 'description' => 'nullable|string|max:4000', 'warranty_period' => 'nullable|string|max:60', 'category_id' => 'nullable|integer|exists:categories,id', 'brand_id' => 'nullable|integer|exists:brands,id', 'unit' => "$req|string|max:20", 'cost_price' => "$req|decimal:0,2|numeric|min:0|max:99999999", 'cash_price' => "$req|decimal:0,2|numeric|min:0|max:99999999", 'wholesale_price' => 'nullable|decimal:0,2|numeric|min:0|max:99999999', 'installment_price' => 'nullable|decimal:0,2|numeric|min:0|max:99999999', 'reorder_level' => 'sometimes|numeric|min:0|max:99999999|decimal:0,3', 'serial_tracked' => 'sometimes|boolean','batch_tracked'=>'sometimes|boolean','tax_rate_id'=>'nullable|integer|exists:tax_rates,id', 'stock' => 'nullable|numeric|min:0|max:99999999', 'warehouse_id' => 'nullable|integer|exists:warehouses,id', 'location_id' => 'nullable|integer|exists:inventory_locations,id'],
+            'products' => $rules + ['sku' => [...$reqArr, 'string', 'max:60', $unique('sku')], 'barcode' => ['nullable', 'string', 'max:80', $unique('barcode')], 'model_number' => 'nullable|string|max:120', 'description' => 'nullable|string|max:4000', 'warranty_period' => 'nullable|string|max:60', 'category_id' => 'nullable|integer|exists:categories,id', 'brand_id' => 'nullable|integer|exists:brands,id', 'unit' => "$req|string|max:20", 'cost_price' => "$req|decimal:0,2|numeric|min:0|max:99999999", 'cash_price' => "$req|decimal:0,2|numeric|min:0|max:99999999", 'wholesale_price' => 'nullable|decimal:0,2|numeric|min:0|max:99999999', 'installment_price' => 'nullable|decimal:0,2|numeric|min:0|max:99999999', 'reorder_level' => 'sometimes|numeric|min:0|max:99999999|decimal:0,3', 'serial_tracked' => 'sometimes|boolean','batch_tracked'=>'sometimes|boolean','tax_rate_id'=>'nullable|integer|exists:tax_rates,id', 'pos_eligible' => 'sometimes|boolean', 'stock' => 'nullable|numeric|min:0|max:99999999', 'warehouse_id' => 'nullable|integer|exists:warehouses,id', 'location_id' => 'nullable|integer|exists:inventory_locations,id', 'serials' => 'sometimes|array|max:10000', 'serials.*' => 'required|string|max:100', 'auto_generate_serials' => 'sometimes|boolean', 'batch_number' => 'nullable|string|max:80', 'batch_expires_on' => 'nullable|date_format:Y-m-d', 'auto_generate_batch' => 'sometimes|boolean'],
             'vehicles' => ['branch_id' => $rules['branch_id'], 'active' => $rules['active'], 'registration_number' => [...$reqArr, 'string', 'max:30', $unique('registration_number')], 'make' => 'nullable|string|max:255', 'model' => 'nullable|string|max:255', 'type' => 'nullable|string|max:40', 'capacity_kg' => 'nullable|integer|min:0|max:1000000', 'mileage' => 'nullable|integer|min:0|max:10000000', 'chassis_number' => ['nullable', 'string', 'max:255', $unique('chassis_number')], 'insurance_expiry' => 'nullable|date_format:Y-m-d', 'licence_expiry' => 'nullable|date_format:Y-m-d'],
             'staff' => $rules + [
                 'user_id' => ['nullable', 'integer', 'exists:users,id', $unique('user_id')],
+                'vehicle_id' => 'nullable|integer|exists:vehicles,id',
+                'assigned_vehicle' => 'nullable|string|max:64',
                 'designation' => "$req|string|max:255",
                 'email' => 'nullable|email|max:255',
                 'monthly_sales_target' => 'nullable|numeric|min:0|max:999999999.99',
