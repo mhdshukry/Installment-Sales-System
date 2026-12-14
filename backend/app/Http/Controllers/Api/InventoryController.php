@@ -166,6 +166,23 @@ class InventoryController extends Controller
         ]);
 
         $batch = \App\Models\ProductBatch::findOrFail($id);
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $userBranchIds = $r->user()->branches()->pluck('branches.id')->all();
+            $hasBalanceAccess = DB::table('batch_balances as bb')
+                ->join('inventory_locations as l', 'l.id', '=', 'bb.inventory_location_id')
+                ->where('bb.product_batch_id', $batch->id)
+                ->whereIn('l.branch_id', $userBranchIds ?: [-1])
+                ->exists();
+            if (! $hasBalanceAccess) {
+                $hasMovementAccess = DB::table('tracking_movements as tm')
+                    ->join('stock_movements as sm', 'sm.id', '=', 'tm.stock_movement_id')
+                    ->join('inventory_locations as l', 'l.id', '=', 'sm.inventory_location_id')
+                    ->where('tm.product_batch_id', $batch->id)
+                    ->whereIn('l.branch_id', $userBranchIds ?: [-1])
+                    ->exists();
+                abort_unless($hasMovementAccess, 403, 'You do not have branch access to modify this batch.');
+            }
+        }
         $batch->update(array_filter($data, fn($v) => !is_null($v)));
 
         return response()->json([
@@ -197,7 +214,7 @@ class InventoryController extends Controller
         return $locQuery
             ->select('inventory_locations.*')
             ->selectSub(DB::table('stock_balances')->selectRaw($valuationExpr)->whereColumn('inventory_location_id', 'inventory_locations.id'), 'valuation_lkr')
-            ->with(['branch:id,name,code', 'warehouse:id,name,code,address', 'vehicle:id,registration_number,make,model'])
+            ->with(['branch:id,name,code,address,phone', 'warehouse:id,name,code,warehouse_type,address,manager,phone,email,bin_capacity,operating_hours,security_type,active', 'vehicle:id,registration_number,make,model'])
             ->withCount('balances')
             ->withSum('balances as total_units', 'quantity')
             ->orderBy('id')
@@ -291,7 +308,7 @@ class InventoryController extends Controller
             'items' => 'required|array|min:1|max:50',
             'items.*.product_id' => 'required|integer|distinct|exists:products,id',
             'items.*.quantity' => 'required|numeric|gt:0|max:9999999|decimal:0,3',
-        ]);
+        ] + \App\Support\TrackingRules::for('items.*.tracking'));
 
         return response()->json($service->proposeTransferBatch($r->user(), $data), 201);
     }
@@ -401,10 +418,6 @@ class InventoryController extends Controller
     public function updateRequest(Request $r, int $id)
     {
         Gate::authorize('inventory.adjust');
-        $request = DB::table('stock_adjustment_requests')->where('id', $id)->first();
-        abort_unless($request, 404, 'Adjustment request not found.');
-        BranchAccess::ensure($r->user(), $request->branch_id);
-        abort_unless($request->status === 'pending', 409, 'Only pending requests can be modified.');
 
         $data = $r->validate([
             'location_id' => 'sometimes|required|integer|exists:inventory_locations,id',
@@ -414,41 +427,51 @@ class InventoryController extends Controller
             'direction' => 'sometimes|required|in:in,out',
         ] + \App\Support\TrackingRules::for('tracking'));
 
-        $payload = json_decode($request->payload, true) ?: [];
-        $branchId = $request->branch_id;
+        DB::transaction(function () use ($r, $id, $data) {
+            $request = DB::table('stock_adjustment_requests')->where('id', $id)->lockForUpdate()->first();
+            abort_unless($request, 404, 'Adjustment request not found.');
+            BranchAccess::ensure($r->user(), $request->branch_id);
+            abort_unless($request->status === 'pending', 409, 'Only pending requests can be modified.');
 
-        if (isset($data['location_id'])) {
-            $location = InventoryLocation::findOrFail((int) $data['location_id']);
-            BranchAccess::ensure($r->user(), $location->branch_id);
-            abort_unless($location->type === 'warehouse', 422, 'Adjustments require a warehouse.');
-            $payload['location_id'] = $location->id;
-            $branchId = $location->branch_id;
-        }
-        if (isset($data['product_id'])) {
-            $payload['product_id'] = (int) $data['product_id'];
-        }
-        if (isset($data['quantity'])) {
-            $payload['quantity'] = (float) $data['quantity'];
-        }
-        if (isset($data['reason'])) {
-            $payload['reason'] = (string) $data['reason'];
-        }
-        if (isset($data['direction'])) {
-            $payload['direction'] = (string) $data['direction'];
-        }
-        if (array_key_exists('tracking', $data)) {
-            if (! empty($data['tracking']['serials']) || ! empty($data['tracking']['batches'])) {
-                $payload['tracking'] = $data['tracking'];
-            } else {
-                unset($payload['tracking']);
+            $oldPayload = json_decode($request->payload, true) ?: [];
+            $payload = $oldPayload;
+            $branchId = $request->branch_id;
+
+            if (isset($data['location_id'])) {
+                $location = InventoryLocation::findOrFail((int) $data['location_id']);
+                BranchAccess::ensure($r->user(), $location->branch_id);
+                abort_unless($location->type === 'warehouse', 422, 'Adjustments require a warehouse.');
+                $payload['location_id'] = $location->id;
+                $branchId = $location->branch_id;
             }
-        }
+            if (isset($data['product_id'])) {
+                $payload['product_id'] = (int) $data['product_id'];
+            }
+            if (isset($data['quantity'])) {
+                $payload['quantity'] = (float) $data['quantity'];
+            }
+            if (isset($data['reason'])) {
+                $payload['reason'] = (string) $data['reason'];
+            }
+            if (isset($data['direction'])) {
+                $payload['direction'] = (string) $data['direction'];
+            }
+            if (array_key_exists('tracking', $data)) {
+                if (! empty($data['tracking']['serials']) || ! empty($data['tracking']['batches'])) {
+                    $payload['tracking'] = $data['tracking'];
+                } else {
+                    unset($payload['tracking']);
+                }
+            }
 
-        DB::table('stock_adjustment_requests')->where('id', $id)->update([
-            'branch_id' => $branchId,
-            'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
-            'updated_at' => now(),
-        ]);
+            app(StockApprovalService::class)->reReserveForUpdate($oldPayload, $payload);
+
+            DB::table('stock_adjustment_requests')->where('id', $id)->update([
+                'branch_id' => $branchId,
+                'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+                'updated_at' => now(),
+            ]);
+        });
 
         return response()->json(['status' => 'updated', 'id' => $id]);
     }
