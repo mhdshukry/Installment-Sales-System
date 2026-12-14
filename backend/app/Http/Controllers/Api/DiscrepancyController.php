@@ -58,6 +58,92 @@ class DiscrepancyController extends Controller
         return $query->latest('d.id')->paginate($r->integer('per_page', 50));
     }
 
+    public function show(Request $r, int $id)
+    {
+        Gate::authorize('trips.view');
+
+        $row = DB::table('trip_discrepancies as d')
+            ->join('trips as t', 't.id', '=', 'd.trip_id')
+            ->leftJoin('branches as b', 'b.id', '=', 't.branch_id')
+            ->leftJoin('warehouses as w', 'w.id', '=', 't.warehouse_id')
+            ->leftJoin('routes as r', 'r.id', '=', 't.route_id')
+            ->leftJoin('vehicles as v', 'v.id', '=', 't.vehicle_id')
+            ->leftJoin('unload_lines as ul', 'ul.id', '=', 'd.unload_line_id')
+            ->leftJoin('unload_reconciliations as ur', 'ur.id', '=', 'ul.unload_reconciliation_id')
+            ->leftJoin('products as p', 'p.id', '=', 'ul.product_id')
+            ->leftJoin('users as u1', 'u1.id', '=', 'd.investigated_by')
+            ->leftJoin('users as u2', 'u2.id', '=', 'd.approved_by')
+            ->leftJoin('users as ur_maker', 'ur_maker.id', '=', 'ur.created_by')
+            ->leftJoin('users as ur_checker', 'ur_checker.id', '=', 'ur.approved_by')
+            ->where('d.id', $id)
+            ->select(
+                'd.*',
+                't.reference as trip_reference',
+                't.branch_id',
+                't.warehouse_id',
+                't.route_id',
+                't.vehicle_id',
+                't.scheduled_date',
+                't.status as trip_status',
+                't.opening_mileage',
+                't.closing_mileage',
+                't.started_at',
+                't.ended_at',
+                'b.name as branch_name',
+                'w.name as warehouse_name',
+                'w.code as warehouse_code',
+                'r.name as route_name',
+                'r.code as route_code',
+                'v.registration_number as vehicle_reg',
+                'v.make as vehicle_make',
+                'v.model as vehicle_model',
+                'ul.product_id',
+                'ul.expected as expected_qty',
+                'ul.counted as counted_qty',
+                'ul.damaged as line_damaged_qty',
+                'ul.reason as unload_line_reason',
+                'ul.tracking as unload_tracking',
+                'ur.status as reconciliation_status',
+                'ur_maker.name as reconciliation_created_by_name',
+                'ur_checker.name as reconciliation_approved_by_name',
+                'p.name as product_name',
+                'p.sku as product_sku',
+                'p.barcode as product_barcode',
+                'p.cash_price as product_cash_price',
+                'u1.name as investigator_name',
+                'u2.name as approver_name'
+            )
+            ->first();
+
+        abort_unless($row, 404, 'Discrepancy record not found.');
+
+        $trip = Trip::findOrFail((int) $row->trip_id);
+        app(TripService::class)->access($r->user(), $trip);
+
+        $tracking = null;
+        if (! empty($row->unload_tracking)) {
+            $decoded = json_decode((string) $row->unload_tracking, true);
+            if (is_array($decoded)) {
+                $tracking = $decoded;
+            }
+        }
+
+        $auditEvents = DB::table('audit_events as a')
+            ->leftJoin('users as u', 'u.id', '=', 'a.actor_id')
+            ->where('a.subject_type', 'discrepancy')
+            ->where('a.subject_id', (string) $id)
+            ->select('a.id', 'a.action', 'a.created_at', 'u.name as actor_name')
+            ->orderByDesc('a.id')
+            ->get();
+
+        $payload = (array) $row;
+        unset($payload['unload_tracking']);
+        $payload['tracking'] = $tracking;
+        $payload['audit_events'] = $auditEvents;
+
+        return response()->json($payload);
+    }
+
     public function index(Request $r, int $id)
     {
         Gate::authorize('trips.view');
