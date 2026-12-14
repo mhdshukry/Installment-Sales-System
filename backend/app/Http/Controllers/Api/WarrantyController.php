@@ -258,6 +258,9 @@ class WarrantyController extends Controller
             'c.service_cost_covered',
             'c.resolved_date',
             'c.resolved_by',
+            'c.service_job_number',
+            'c.converted_to_service',
+            'c.rejection_reason',
             'c.status',
             'c.created_at',
             'w.serial_number',
@@ -320,6 +323,9 @@ class WarrantyController extends Controller
             'service_cost_covered' => (float) ($c->service_cost_covered ?? 0),
             'resolved_date' => $c->resolved_date,
             'resolved_by' => $c->resolved_by,
+            'service_job_number' => $c->service_job_number ?? null,
+            'converted_to_service' => (bool) ($c->converted_to_service ?? false),
+            'rejection_reason' => $c->rejection_reason ?? null,
             'claim_date' => substr($c->created_at, 0, 10),
             'created_at' => $c->created_at,
             'status' => $frontendStatus,
@@ -386,7 +392,10 @@ class WarrantyController extends Controller
         $claim = DB::table('warranty_claims')->where('id', $id)->lockForUpdate()->first();
         abort_unless($claim, 404, 'Warranty claim not found');
         [, $sale] = $this->saleForWarranty($r, $claim->warranty_id);
-        abort_if(in_array($claim->status, ['closed', 'rejected']), 409, 'A closed or rejected claim cannot be edited.');
+        abort_if($claim->status === 'closed', 409, 'A closed claim cannot be edited.');
+        $isRejectedConversionOnly = $claim->status === 'rejected'
+            && $r->hasAny(['service_job_number', 'converted_to_service', 'resolution_notes', 'resolution_type', 'rejection_reason']);
+        abort_if($claim->status === 'rejected' && ! $isRejectedConversionOnly, 409, 'A closed or rejected claim cannot be edited.');
         $data = $r->validate([
             'customer_complaint' => 'sometimes|string|min:3|max:4000', 'complaint' => 'sometimes|string|min:3|max:4000',
             'defect_category' => 'sometimes|nullable|string|max:255', 'intake_condition' => 'sometimes|nullable|string|max:4000',
@@ -397,7 +406,13 @@ class WarrantyController extends Controller
             'resolution_notes' => 'sometimes|nullable|string|max:4000', 'parts_replaced' => 'sometimes|nullable|array|max:100',
             'service_cost_covered' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
             'resolved_date' => 'sometimes|nullable|date_format:Y-m-d', 'resolved_by' => 'sometimes|nullable|string|max:255',
+            'service_job_number' => 'sometimes|nullable|string|max:64',
+            'converted_to_service' => 'sometimes|boolean',
+            'rejection_reason' => 'sometimes|nullable|string|max:4000',
         ]);
+        if ($isRejectedConversionOnly) {
+            $data = collect($data)->only(['service_job_number', 'converted_to_service', 'resolution_type', 'resolution_notes', 'rejection_reason'])->all();
+        }
         $updateData = collect($data)->except(['customer_complaint', 'parts_replaced'])->all();
         if (array_key_exists('customer_complaint', $data)) $updateData['complaint'] = $data['customer_complaint'];
         if (array_key_exists('parts_replaced', $data)) $updateData['parts_replaced'] = json_encode($data['parts_replaced']);
@@ -483,7 +498,15 @@ class WarrantyController extends Controller
                 'closed' => ['inspecting'],
             ];
             abort_unless(in_array($data['status'], $next[$claim->status] ?? []), 409, 'Invalid warranty transition.');
-            DB::table('warranty_claims')->where('id', $id)->update(['status' => $data['status'], 'updated_at' => now()]);
+            $claimUpdates = ['status' => $data['status'], 'updated_at' => now()];
+            if ($data['status'] === 'rejected' && empty($claim->rejection_reason)) {
+                $claimUpdates['rejection_reason'] = $r->input('rejection_reason', $data['note']);
+            }
+            if ($r->filled('service_job_number')) {
+                $claimUpdates['service_job_number'] = (string) $r->input('service_job_number');
+                $claimUpdates['converted_to_service'] = true;
+            }
+            DB::table('warranty_claims')->where('id', $id)->update($claimUpdates);
             DB::table('warranty_events')->insert(['warranty_claim_id' => $id, 'actor_id' => $r->user()->id, 'status' => $data['status'], 'note' => $data['note'], 'created_at' => now()]);
             app(AuditService::class)->record($r->user()->id, $sale->branch_id, 'warranties.status', 'warranty_claim', $id, $data);
 
