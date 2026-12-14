@@ -21,7 +21,19 @@ class SaleController extends Controller
         $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
 
         $query = BranchAccess::query(Sale::query(), $r->user())
-            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation']);
+            ->with([
+                'customer',
+                'branch',
+                'items.product',
+                'payments',
+                'installmentAccount.schemeVersion.scheme',
+                'installmentAccount.schedules',
+                'installmentAccount.guarantors',
+                'user',
+                'trip.vehicle',
+                'trip.route',
+                'inventoryLocation',
+            ]);
 
         if ($r->filled('branch_id')) {
             $bId = $r->integer('branch_id');
@@ -52,7 +64,32 @@ class SaleController extends Controller
             });
         }
 
-        return $query->latest('id')->paginate($perPage);
+        $summaryBase = clone $query;
+        $summaryRow = (clone $summaryBase)
+            ->leftJoin('installment_accounts as ia', 'ia.sale_id', '=', 'sales.id')
+            ->selectRaw("
+                COUNT(sales.id) as total_count,
+                COALESCE(SUM(sales.total), 0) as total_revenue,
+                SUM(CASE WHEN ia.id IS NULL AND sales.status != 'refunded' THEN 1 ELSE 0 END) as cash_count,
+                COALESCE(SUM(CASE WHEN ia.id IS NULL AND sales.status != 'refunded' THEN sales.total ELSE 0 END), 0) as cash_total,
+                SUM(CASE WHEN ia.id IS NOT NULL THEN 1 ELSE 0 END) as installment_count,
+                COALESCE(SUM(CASE WHEN ia.id IS NOT NULL THEN sales.total ELSE 0 END), 0) as installment_total,
+                SUM(CASE WHEN sales.status = 'refunded' THEN 1 ELSE 0 END) as refunded_count
+            ")
+            ->first();
+
+        $paginated = $query->latest('id')->paginate($perPage)->toArray();
+        $paginated['summary'] = [
+            'total_count' => (int) ($summaryRow->total_count ?? 0),
+            'total_revenue' => (float) ($summaryRow->total_revenue ?? 0),
+            'cash_count' => (int) ($summaryRow->cash_count ?? 0),
+            'cash_total' => (float) ($summaryRow->cash_total ?? 0),
+            'installment_count' => (int) ($summaryRow->installment_count ?? 0),
+            'installment_total' => (float) ($summaryRow->installment_total ?? 0),
+            'refunded_count' => (int) ($summaryRow->refunded_count ?? 0),
+        ];
+
+        return $paginated;
     }
 
     public function show(Request $r, int $id)
@@ -60,7 +97,7 @@ class SaleController extends Controller
         Gate::authorize('sales.view');
 
         return BranchAccess::query(Sale::query(), $r->user())
-            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount.schedules', 'installmentAccount.guarantors', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation'])
+            ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount.schemeVersion.scheme', 'installmentAccount.schedules', 'installmentAccount.guarantors', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation'])
             ->findOrFail($id);
     }
 
