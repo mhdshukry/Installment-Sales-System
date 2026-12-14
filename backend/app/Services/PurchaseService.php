@@ -6,6 +6,8 @@ use App\Models\InventoryLocation;
 use App\Models\Purchase;
 use App\Models\PurchaseItem;
 use App\Models\PurchaseReceipt;
+use App\Models\PurchaseReturn;
+use App\Models\PurchaseReturnItem;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Models\Warehouse;
@@ -61,12 +63,24 @@ class PurchaseService
             $total = $taxable + $taxTotal;
             abort_if($total > 9999999999, 422, 'Purchase exceeds the supported transaction limit of LKR 99,999,999.99.');
 
+            $isDraft = (bool) ($data['is_draft'] ?? false);
+            $submitForApproval = (bool) ($data['submit_for_approval'] ?? false);
+            $approvalStatus = $existing?->approval_status;
+            if ($submitForApproval) {
+                $isDraft = true;
+                $approvalStatus = 'pending_approval';
+            } elseif (! $isDraft && $approvalStatus === 'pending_approval') {
+                // Directly issuing from pending_approval requires approve endpoint; keep pending_approval unless explicitly draft saved.
+                $isDraft = true;
+            } elseif (! $isDraft && ! $existing) {
+                $approvalStatus = null;
+            }
+
             $purchase = $existing ?? new Purchase(['reference' => (string) Str::uuid(), 'document_number' => app(DocumentNumberService::class)->next($warehouse->branch_id, 'PUR'), 'created_by' => $actor->id]);
             $purchase->fill([
                 'branch_id' => $warehouse->branch_id,
                 'warehouse_id' => $warehouse->id,
                 'supplier_id' => $supplier->id,
-                'created_by' => $actor->id,
                 'total' => Decimal::format($total),
                 'discount_total' => Decimal::format($discountTotal),
                 'shipping_fee' => Decimal::format($shippingFee),
@@ -74,7 +88,8 @@ class PurchaseService
                 'tax_total' => Decimal::format($taxTotal),
                 'supplier_invoice' => $data['supplier_invoice'] ?? null,
                 'order_date' => $data['order_date'] ?? ($existing->order_date ?? null),
-                'is_draft' => $data['is_draft'] ?? false,
+                'is_draft' => $isDraft,
+                'approval_status' => $approvalStatus,
                 'notes' => $data['notes'] ?? null,
                 'terms_conditions' => $data['terms_conditions'] ?? null,
                 'expected_on' => $data['expected_on'] ?? null,
@@ -101,6 +116,7 @@ class PurchaseService
             $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
             BranchAccess::ensure($actor, $purchase->branch_id);
             abort_unless(in_array($purchase->status, ['pending', 'partial'], true), 409, 'Purchase is already completely received.');
+            abort_if($purchase->approval_status === 'pending_approval', 409, 'Purchase order must be approved before receiving goods.');
             abort_if($purchase->is_draft, 409, 'Issue the draft purchase order before receiving goods.');
             abort_unless(Warehouse::findOrFail($purchase->warehouse_id)->active, 422, 'Warehouse is inactive.');
             abort_if($purchase->created_by === $actor->id && ! ($actor->hasRole('Super Administrator') && ! app()->runningUnitTests()), 403, 'A different authorized staff member must receive the purchase.');
@@ -166,7 +182,8 @@ class PurchaseService
 
             $receiptCount = $purchase->receipts()->count() + 1;
             $baseDoc = $purchase->document_number ?: ('PUR-' . $purchase->id);
-            $grnNumber = sprintf('%s-GRN-%02d', $baseDoc, $receiptCount);
+            $grnPrefix = \App\Support\SystemPolicy::prefix('grn_prefix', 'GRN');
+            $grnNumber = sprintf('%s-%s-%02d', $baseDoc, $grnPrefix, $receiptCount);
 
             $grnOperationId = $receiptCount === 1 && strlen((string) $purchase->reference) <= 36
                 ? (string) $purchase->reference
@@ -304,6 +321,197 @@ class PurchaseService
             ]);
 
             return $purchase->fresh()->load(['items.product', 'receipts.items.product', 'receipts.receiver:id,name'])->toArray();
+        });
+    }
+
+    public function approvePo(User $actor, int $id, string $key): array
+    {
+        Gate::forUser($actor)->authorize('purchases.approve');
+
+        return app(IdempotencyService::class)->run($actor, 'purchases.approve', $key, ['purchase_id' => $id], function () use ($actor, $id) {
+            $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchAccess::ensure($actor, $purchase->branch_id);
+            abort_unless($purchase->status === 'pending', 409, 'Only pending purchase orders can be approved for issue.');
+            abort_if($purchase->created_by === $actor->id, 403, 'Creator cannot approve their own purchase order.');
+
+            $purchase->update([
+                'is_draft' => false,
+                'approval_status' => 'approved',
+                'approved_by' => $actor->id,
+                'approved_at' => now(),
+                'revision' => ($purchase->revision ?? 1) + 1,
+            ]);
+
+            app(AuditService::class)->record($actor->id, $purchase->branch_id, 'purchases.approve', 'purchase', $id);
+
+            return $purchase->fresh()->load(['items.product', 'supplier', 'warehouse', 'creator', 'approver'])->toArray();
+        });
+    }
+
+    public function cancel(User $actor, int $id, ?string $reason = null): array
+    {
+        abort_unless($actor->can('purchases.create') || $actor->can('purchases.approve'), 403, 'Unauthorized to cancel purchase order.');
+
+        return DB::transaction(function () use ($actor, $id, $reason) {
+            $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchAccess::ensure($actor, $purchase->branch_id);
+            abort_unless($purchase->status === 'pending' && ! $purchase->receipts()->exists(), 409, 'Only unreceived pending purchase orders can be cancelled. Use short-close for partially received orders.');
+
+            $purchase->update([
+                'status' => 'cancelled',
+                'is_draft' => false,
+                'cancelled_by' => $actor->id,
+                'cancelled_at' => now(),
+                'cancel_reason' => $reason ?: 'Cancelled prior to goods receipt',
+                'revision' => ($purchase->revision ?? 1) + 1,
+            ]);
+
+            app(AuditService::class)->record($actor->id, $purchase->branch_id, 'purchases.cancel', 'purchase', $id, ['reason' => $reason]);
+
+            return $purchase->fresh()->load(['items.product', 'supplier', 'warehouse'])->toArray();
+        });
+    }
+
+    public function shortClose(User $actor, int $id, string $reason): array
+    {
+        Gate::forUser($actor)->authorize('purchases.approve');
+
+        return DB::transaction(function () use ($actor, $id, $reason) {
+            $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchAccess::ensure($actor, $purchase->branch_id);
+            abort_unless($purchase->status === 'partial', 409, 'Only partially received purchase orders can be short-closed.');
+
+            $purchase->update([
+                'status' => 'short_closed',
+                'short_closed_by' => $actor->id,
+                'short_closed_at' => now(),
+                'short_close_reason' => $reason,
+                'revision' => ($purchase->revision ?? 1) + 1,
+            ]);
+
+            app(AuditService::class)->record($actor->id, $purchase->branch_id, 'purchases.short_close', 'purchase', $id, ['reason' => $reason]);
+
+            return $purchase->fresh()->load(['items.product', 'receipts.items.product'])->toArray();
+        });
+    }
+
+    public function createReturn(User $actor, int $id, array $data): array
+    {
+        Gate::forUser($actor)->authorize('purchases.approve');
+
+        return app(IdempotencyService::class)->run($actor, 'purchases.return', $data['idempotency_key'], ['purchase_id' => $id] + $data, function () use ($actor, $id, $data) {
+            $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchAccess::ensure($actor, $purchase->branch_id);
+            abort_unless(in_array($purchase->status, ['partial', 'received', 'short_closed'], true), 409, 'Purchase returns require received goods.');
+            abort_unless(Warehouse::findOrFail($purchase->warehouse_id)->active, 422, 'Warehouse is inactive.');
+
+            $location = InventoryLocation::where('warehouse_id', $purchase->warehouse_id)
+                ->where('type', 'warehouse')
+                ->latest('id')
+                ->firstOrFail();
+
+            $poItems = PurchaseItem::where('purchase_id', $purchase->id)
+                ->with(['product', 'receiptItems'])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $returnedByLine = PurchaseReturnItem::query()
+                ->join('purchase_returns', 'purchase_returns.id', '=', 'purchase_return_items.purchase_return_id')
+                ->where('purchase_returns.purchase_id', $purchase->id)
+                ->where('purchase_returns.status', 'approved')
+                ->selectRaw('purchase_item_id, SUM(quantity_returned) as total_returned')
+                ->groupBy('purchase_item_id')
+                ->pluck('total_returned', 'purchase_item_id');
+
+            $returnCount = $purchase->returns()->count() + 1;
+            $baseDoc = $purchase->document_number ?: ('PUR-' . $purchase->id);
+            $debitNoteNumber = sprintf('%s-DN-%02d', $baseDoc, $returnCount);
+            $operationId = (string) Str::uuid();
+
+            $purchaseReturn = PurchaseReturn::create([
+                'purchase_id' => $purchase->id,
+                'branch_id' => $purchase->branch_id,
+                'warehouse_id' => $purchase->warehouse_id,
+                'supplier_id' => $purchase->supplier_id,
+                'debit_note_number' => $debitNoteNumber,
+                'created_by' => $actor->id,
+                'approved_by' => $actor->id,
+                'total_return_value' => '0.00',
+                'reason' => $data['reason'],
+                'status' => 'approved',
+                'returned_at' => now(),
+            ]);
+
+            $seenLines = [];
+            $returnItemsCents = 0;
+
+            foreach ($data['lines'] as $payloadLine) {
+                $line = isset($payloadLine['purchase_item_id'])
+                    ? $poItems->get((int) $payloadLine['purchase_item_id'])
+                    : $poItems->firstWhere('product_id', (int) ($payloadLine['product_id'] ?? 0));
+
+                abort_unless($line, 422, 'Return line does not belong to this purchase order.');
+                abort_if(in_array($line->id, $seenLines, true), 422, 'Duplicate purchase line in debit note.');
+                $seenLines[] = $line->id;
+
+                $qtyScaled = Decimal::scaled((string) $payloadLine['quantity_returned'], 3);
+                $receivedScaled = Decimal::scaled((string) $line->receiptItems->sum('quantity_received'), 3);
+                $alreadyReturnedScaled = Decimal::scaled((string) ($returnedByLine[$line->id] ?? 0), 3);
+                $returnableScaled = max(0, $receivedScaled - $alreadyReturnedScaled);
+
+                abort_if($qtyScaled <= 0, 422, 'Returned quantity must be greater than zero.');
+                abort_if($qtyScaled > $returnableScaled, 422, 'Returned quantity exceeds available received quantity.');
+
+                $orderedScaled = Decimal::scaled((string) $line->quantity, 3);
+                $lineTotalCents = Decimal::scaled((string) $line->line_total);
+                $returnedLineCents = $orderedScaled > 0
+                    ? intdiv($lineTotalCents * $qtyScaled + intdiv($orderedScaled, 2), $orderedScaled)
+                    : 0;
+                $returnItemsCents += $returnedLineCents;
+
+                $effectiveCost = $qtyScaled > 0
+                    ? number_format(($returnedLineCents / 100) / ($qtyScaled / 1000), 2, '.', '')
+                    : (string) $line->unit_cost;
+
+                $tracking = is_array($payloadLine['tracking'] ?? null) ? $payloadLine['tracking'] : [];
+
+                app(StockService::class)->move(
+                    $actor,
+                    $location->id,
+                    $line->product_id,
+                    -$qtyScaled,
+                    'purchase_return',
+                    'Debit Note ' . $debitNoteNumber . ' (' . $data['reason'] . ')',
+                    $operationId,
+                    null,
+                    $effectiveCost,
+                    $tracking
+                );
+
+                $purchaseReturn->items()->create([
+                    'purchase_item_id' => $line->id,
+                    'product_id' => $line->product_id,
+                    'quantity_returned' => Decimal::format($qtyScaled, 3),
+                    'unit_cost' => $effectiveCost,
+                    'line_total' => Decimal::format($returnedLineCents),
+                    'tracking' => $tracking ?: null,
+                ]);
+            }
+
+            $vatScaled = Decimal::scaled((string) ($purchase->vat_rate ?? 0), 2);
+            $returnVatCents = $vatScaled > 0 ? intdiv($returnItemsCents * $vatScaled + 5000, 10000) : 0;
+            $purchaseReturn->update([
+                'total_return_value' => Decimal::format($returnItemsCents + $returnVatCents),
+            ]);
+
+            app(AuditService::class)->record($actor->id, $purchase->branch_id, 'purchases.return', 'purchase', $purchase->id, [
+                'debit_note_number' => $debitNoteNumber,
+                'total_return_value' => $purchaseReturn->total_return_value,
+            ]);
+
+            return $purchaseReturn->fresh()->load(['items.product:id,name,sku', 'creator:id,name', 'approver:id,name'])->toArray();
         });
     }
 }
