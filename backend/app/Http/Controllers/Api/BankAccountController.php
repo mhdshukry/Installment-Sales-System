@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Schema;
 use App\Support\BranchAccess;
 use App\Services\IdempotencyService;
 use App\Services\AuditService;
@@ -16,9 +17,17 @@ class BankAccountController extends Controller
     public function index(Request $request)
     {
         Gate::authorize('finance.view');
-        $query = DB::table('bank_accounts')->orderBy('id');
+        $query = DB::table('bank_accounts as ba')
+            ->leftJoin('branches as b', 'b.id', '=', 'ba.branch_id')
+            ->select('ba.*', 'b.name as erp_branch_name', 'b.code as erp_branch_code')
+            ->orderBy('ba.id');
         if (! $request->user()->hasRole('Super Administrator')) {
-            $query->whereIn('branch_id', $request->user()->branches()->select('branches.id'));
+            $query->whereIn('ba.branch_id', $request->user()->branches()->select('branches.id'));
+        }
+        if ($request->filled('branch_id')) {
+            $bId = $request->integer('branch_id');
+            BranchAccess::ensure($request->user(), $bId);
+            $query->where('ba.branch_id', $bId);
         }
         $accounts = $query->get();
         return response()->json($accounts);
@@ -29,6 +38,9 @@ class BankAccountController extends Controller
         Gate::authorize('finance.view');
         $account = $this->scopedAccount($request, $id);
         abort_unless($account, 404, 'Bank account not found');
+        $branch = DB::table('branches')->where('id', $account->branch_id)->first();
+        $account->erp_branch_name = $branch?->name;
+        $account->erp_branch_code = $branch?->code;
         $transactions = DB::table('bank_transactions')->where('bank_account_id', $id)->latest('id')->get();
         $account->transactions = $transactions;
 
@@ -195,6 +207,192 @@ class BankAccountController extends Controller
                     'message' => 'Inter-bank transfer executed successfully.',
                     'source_account' => (array) DB::table('bank_accounts')->find($source->id),
                     'target_account' => (array) DB::table('bank_accounts')->find($target->id),
+                ];
+            }, 3);
+        });
+    }
+
+    public function reconciliations(Request $request, int $id)
+    {
+        Gate::authorize('finance.view');
+        $account = $this->scopedAccount($request, $id);
+
+        $unreconciled = DB::table('bank_transactions')
+            ->where('bank_account_id', $account->id)
+            ->whereNull('reconciled_at')
+            ->orderBy('id')
+            ->get();
+
+        $reconciled = DB::table('bank_transactions')
+            ->where('bank_account_id', $account->id)
+            ->whereNotNull('reconciled_at')
+            ->latest('id')
+            ->limit(30)
+            ->get();
+
+        $history = Schema::hasTable('bank_reconciliations')
+            ? DB::table('bank_reconciliations as br')
+                ->leftJoin('users as u', 'u.id', '=', 'br.reconciled_by')
+                ->where('br.bank_account_id', $account->id)
+                ->select('br.*', 'u.name as reconciled_by_name')
+                ->latest('br.id')
+                ->limit(25)
+                ->get()
+            : collect();
+
+        return response()->json([
+            'account' => $account,
+            'unreconciled_transactions' => $unreconciled,
+            'reconciled_transactions' => $reconciled,
+            'reconciliations' => $history,
+        ]);
+    }
+
+    public function reconcile(Request $request, int $id, IdempotencyService $keys)
+    {
+        Gate::authorize('finance.manage');
+        $account = $this->scopedAccount($request, $id);
+
+        $data = $request->validate([
+            'statement_date' => 'required|date_format:Y-m-d',
+            'statement_balance' => 'required|numeric|decimal:0,2',
+            'transaction_ids' => 'sometimes|array',
+            'transaction_ids.*' => 'integer',
+            'adjustment_action' => 'sometimes|in:none,post_variance',
+            'statement_lines' => 'sometimes|array|max:500',
+            'reference' => 'nullable|string|max:100',
+            'notes' => 'nullable|string|max:1000',
+            'idempotency_key' => 'required|uuid',
+        ]);
+
+        return $keys->run($request->user(), 'bank_accounts.reconcile', $data['idempotency_key'], ['account_id' => $id] + $data, function () use ($account, $data, $request) {
+            return DB::transaction(function () use ($account, $data, $request) {
+                $lockedAccount = DB::table('bank_accounts')->where('id', $account->id)->lockForUpdate()->first();
+                abort_unless($lockedAccount, 404, 'Bank account not found');
+
+                $requestedIds = collect($data['transaction_ids'] ?? [])->map(fn ($v) => (int) $v)->unique()->values();
+                $matchedRows = $requestedIds->isNotEmpty()
+                    ? DB::table('bank_transactions')
+                        ->where('bank_account_id', $account->id)
+                        ->whereNull('reconciled_at')
+                        ->whereIn('id', $requestedIds->all())
+                        ->lockForUpdate()
+                        ->get()
+                    : collect();
+
+                if ($requestedIds->isNotEmpty() && $matchedRows->count() !== $requestedIds->count()) {
+                    abort(422, 'One or more selected bank transactions are invalid or already reconciled.');
+                }
+
+                $unreconciledUnchecked = DB::table('bank_transactions')
+                    ->where('bank_account_id', $account->id)
+                    ->whereNull('reconciled_at')
+                    ->when($requestedIds->isNotEmpty(), fn ($q) => $q->whereNotIn('id', $requestedIds->all()))
+                    ->get();
+
+                $outflowTypes = ['withdrawal', 'transfer_out', 'bank_fee'];
+                $uncheckedNet = 0.0;
+                foreach ($unreconciledUnchecked as $tx) {
+                    $amt = (float) $tx->amount;
+                    $uncheckedNet += in_array((string) $tx->type, $outflowTypes, true) ? -$amt : $amt;
+                }
+
+                $bookBalance = round((float) $lockedAccount->current_balance, 2);
+                $statementBalance = round((float) $data['statement_balance'], 2);
+                $clearedBookBalance = round($bookBalance - $uncheckedNet, 2);
+                $variance = round($statementBalance - $clearedBookBalance, 2);
+
+                $adjustmentAction = $data['adjustment_action'] ?? 'none';
+                $adjustmentType = 'none';
+                $adjustmentAmount = 0.0;
+                $ref = trim((string) ($data['reference'] ?? '')) ?: ('REC-' . str_replace('-', '', $data['statement_date']) . '-' . $account->id);
+                $matchedIds = $matchedRows->pluck('id')->map(fn ($v) => (int) $v)->all();
+
+                if ($adjustmentAction === 'post_variance' && abs($variance) >= 0.01) {
+                    $adjustmentAmount = round(abs($variance), 2);
+                    if ($variance < 0) {
+                        $adjustmentType = 'bank_fee';
+                        DB::table('bank_accounts')->where('id', $account->id)->decrement('current_balance', $adjustmentAmount);
+                        $adjTxnId = DB::table('bank_transactions')->insertGetId([
+                            'bank_account_id' => $account->id,
+                            'type' => 'bank_fee',
+                            'amount' => $adjustmentAmount,
+                            'reference' => $ref . '-FEE',
+                            'description' => trim((string) ($data['notes'] ?? '')) ?: "Reconciliation bank charges / variance adjustment ({$data['statement_date']})",
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+                    } else {
+                        $adjustmentType = 'interest_income';
+                        DB::table('bank_accounts')->where('id', $account->id)->increment('current_balance', $adjustmentAmount);
+                        $adjTxnId = DB::table('bank_transactions')->insertGetId([
+                            'bank_account_id' => $account->id,
+                            'type' => 'interest_income',
+                            'amount' => $adjustmentAmount,
+                            'reference' => $ref . '-INT',
+                            'description' => trim((string) ($data['notes'] ?? '')) ?: "Reconciliation bank interest / credit adjustment ({$data['statement_date']})",
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+                    }
+                    $matchedIds[] = (int) $adjTxnId;
+                    $bookBalance = round($bookBalance + $variance, 2);
+                    $clearedBookBalance = $statementBalance;
+                    $variance = 0.0;
+                }
+
+                $recId = DB::table('bank_reconciliations')->insertGetId([
+                    'bank_account_id' => $account->id,
+                    'branch_id' => (int) $lockedAccount->branch_id,
+                    'reconciled_by' => (int) $request->user()->id,
+                    'reference' => $ref,
+                    'statement_date' => $data['statement_date'],
+                    'book_balance' => $bookBalance,
+                    'statement_balance' => $statementBalance,
+                    'cleared_book_balance' => $clearedBookBalance,
+                    'variance' => $variance,
+                    'adjustment_type' => $adjustmentType,
+                    'adjustment_amount' => $adjustmentAmount,
+                    'matched_transaction_ids' => json_encode($matchedIds),
+                    'statement_lines' => ! empty($data['statement_lines']) ? json_encode($data['statement_lines']) : null,
+                    'notes' => $data['notes'] ?? null,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                if (! empty($matchedIds)) {
+                    DB::table('bank_transactions')
+                        ->whereIn('id', $matchedIds)
+                        ->update([
+                            'reconciled_at' => now(),
+                            'reconciliation_id' => $recId,
+                            'updated_at' => now(),
+                        ]);
+                }
+
+                DB::table('bank_accounts')
+                    ->where('id', $account->id)
+                    ->update([
+                        'last_reconciled_balance' => $statementBalance,
+                        'last_reconciled_at' => now(),
+                        'last_reconciliation_reference' => $ref,
+                        'updated_at' => now(),
+                    ]);
+
+                app(AuditService::class)->record($request->user()->id, $lockedAccount->branch_id, 'bank_accounts.reconcile', 'bank_account', $account->id, [
+                    'reconciliation_id' => $recId,
+                    'statement_date' => $data['statement_date'],
+                    'statement_balance' => $statementBalance,
+                    'variance' => $variance,
+                    'adjustment_type' => $adjustmentType,
+                    'adjustment_amount' => $adjustmentAmount,
+                    'matched_count' => count($matchedIds),
+                ]);
+
+                return [
+                    'message' => 'Bank statement reconciliation recorded successfully.',
+                    'reconciliation' => (array) DB::table('bank_reconciliations')->find($recId),
+                    'account' => (array) DB::table('bank_accounts')->find($account->id),
                 ];
             }, 3);
         });
