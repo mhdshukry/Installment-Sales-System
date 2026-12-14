@@ -96,13 +96,25 @@ class InstallmentAdjustmentService
             }
             abort_unless($request->status==='pending',409,'Adjustment already processed.');abort_unless(hash_equals($request->basis_hash,$this->basis($account->id)),409,'Account changed; request a fresh adjustment.');
             $payload=json_decode($request->payload,true,flags:JSON_THROW_ON_ERROR);$this->validatePayload($account->id,$request->type,$payload);$credit=0;$debit=0;$entries=[];
-            if($request->type==='waiver'){
+            if ($request->type === 'waiver') {
+                $requiredLevel = (string) ($settings['waiver_approval_level'] ?? 'Branch Manager');
+                if ($requiredLevel === 'Super Admin' && ! $actor->hasRole('Super Administrator')) {
+                    abort(403, 'Waiver approvals require Super Administrator authority under current policy.');
+                }
+                if (
+                    $requiredLevel === 'Area Credit Controller'
+                    && ! $actor->hasAnyRole(['Super Administrator', 'Company Administrator', 'Finance Manager', 'Area Credit Controller'])
+                ) {
+                    abort(403, 'Waiver approvals require Area Credit Controller or higher authority under current policy.');
+                }
                 $waiverLimit = Decimal::scaled((string) ($settings['waiver_limit_branch_mgr'] ?? '2500'));
                 $waiverTotal = 0;
-                foreach($payload['lines']??[]as$line){
-                    $waiverTotal += Decimal::scaled((string)($line['principal']??'0')) + Decimal::scaled((string)($line['interest']??'0')) + Decimal::scaled((string)($line['fee']??'0'));
+                foreach ($payload['lines'] ?? [] as $line) {
+                    $waiverTotal += Decimal::scaled((string) ($line['principal'] ?? '0'))
+                        + Decimal::scaled((string) ($line['interest'] ?? '0'))
+                        + Decimal::scaled((string) ($line['fee'] ?? '0'));
                 }
-                if ($waiverTotal > $waiverLimit && ! $actor->hasAnyRole(['Super Administrator', 'Company Administrator'])) {
+                if ($waiverTotal > $waiverLimit && ! $actor->hasAnyRole(['Super Administrator', 'Company Administrator', 'Finance Manager'])) {
                     abort(403, 'Waiver exceeds the Branch Manager approval limit configured in Interest & Penalty Policies.');
                 }
             }
