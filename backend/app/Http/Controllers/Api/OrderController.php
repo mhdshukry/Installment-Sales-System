@@ -83,15 +83,25 @@ class OrderController extends Controller
             ->get();
         $customer = DB::table('customers')->where('id', $order->customer_id)->first();
         $branch = DB::table('branches')->where('id', $order->branch_id)->first(['id', 'name', 'address', 'phone']);
+        $location = ! empty($order->inventory_location_id)
+            ? DB::table('inventory_locations')->where('id', $order->inventory_location_id)->first(['id', 'name', 'type'])
+            : null;
 
         $extra = [
             'items' => $items,
             'customer' => $customer,
             'branch' => $branch,
+            'location' => $location,
             'customer_name' => $customer?->name,
             'customer_phone' => $customer?->phone,
             'customer_nic' => $customer?->identity_number,
         ];
+        if ($type === 'quotations') {
+            $itemsSubtotal = $items->reduce(fn ($sum, $line) => bcadd($sum, (string) ($line->line_total ?? 0), 2), '0.00');
+            $computedDiscount = max(0, (float) bcsub($itemsSubtotal, (string) ($order->total ?? 0), 2));
+            $extra['subtotal'] = (float) $itemsSubtotal;
+            $extra['discount'] = $computedDiscount;
+        }
         if ($type === 'pre_orders') {
             $depositRow = DB::table('pre_order_deposits')->where('pre_order_id', $id)->first();
             $extra['deposit'] = $depositRow;
@@ -139,8 +149,20 @@ class OrderController extends Controller
     public function convert(Request $r, string $type, int $id, OrderService $service)
     {
         $data = $r->validate(['idempotency_key' => 'required|uuid',
+            'inventory_location_id' => 'sometimes|nullable|integer|exists:inventory_locations,id',
+            'customer_id' => 'sometimes|nullable|integer|exists:customers,id',
+            'sale_type' => 'sometimes|nullable|string|in:cash,wholesale,installment',
+            'order_discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'tax_rate' => 'sometimes|nullable|numeric|min:0|max:1|decimal:0,4',
             'items' => 'sometimes|array|max:100',
-            'items.*.product_id' => 'required_with:items|integer|distinct|exists:products,id',
+            'items.*.product_id' => 'required_with:items|integer|exists:products,id',
+            'items.*.quantity' => 'sometimes|numeric|gt:0|max:100000|decimal:0,3',
+            'items.*.discount_percent' => 'sometimes|numeric|between:0,100|decimal:0,4',
+            'items.*.is_free_gift' => 'sometimes|boolean',
+            'items.*.promotion_id' => 'sometimes|nullable|integer',
+            'items.*.promotion_code' => 'sometimes|nullable|string|max:60',
+            'items.*.batch_id' => 'sometimes|nullable|integer|exists:product_batches,id',
+            'items.*.batch_number' => 'sometimes|nullable|string|max:255',
             'items.*.tracking' => 'sometimes|array',
             'items.*.tracking.serials' => 'sometimes|array|max:100',
             'items.*.tracking.serials.*' => 'string|distinct|max:255',
@@ -170,6 +192,8 @@ class OrderController extends Controller
             'items.*.quantity' => 'required_with:items|numeric|gt:0|max:100000|decimal:0,3',
             'items.*.unit_price' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
             'discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'order_discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'apply_vat' => 'sometimes|boolean',
         ];
         $rules[$type === 'quotations' ? 'valid_until' : 'expected_on'] = 'sometimes|nullable|date_format:Y-m-d|after_or_equal:today';
 
