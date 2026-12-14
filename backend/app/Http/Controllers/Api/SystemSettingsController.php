@@ -443,10 +443,6 @@ class SystemSettingsController extends Controller
                     ['key' => 'registration_number'],
                     ['value' => $validated['registration_number'], 'updated_at' => now(), 'created_at' => now()]
                 );
-                DB::table('system_settings')->updateOrInsert(
-                    ['key' => 'tax_registration_no'],
-                    ['value' => $validated['registration_number'], 'updated_at' => now(), 'created_at' => now()]
-                );
             }
 
             if (isset($validated['tax_number'])) {
