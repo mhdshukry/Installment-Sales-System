@@ -30,11 +30,15 @@ class ProductBulkController extends Controller
         'name',
         'sku',
         'barcode',
+        'model_number',
+        'description',
+        'warranty_period',
         'category',
         'brand',
         'unit',
         'cost_price',
         'wholesale_price',
+        'installment_price',
         'cash_price',
         'reorder_level',
         'tracking_mode',
@@ -44,6 +48,7 @@ class ProductBulkController extends Controller
         'batch_number',
         'batch_expires_on',
         'active',
+        'pos_eligible',
     ];
 
     /**
@@ -65,11 +70,15 @@ class ProductBulkController extends Controller
                 'Samsung 55 Crystal 4K Smart TV',
                 'SAM-TV-55CU7000',
                 '8806094900011',
+                'UA55CU7000',
+                '4K UHD Smart LED Television with Crystal Processor',
+                '24 Months',
                 'Smart TVs',
                 'Samsung',
                 'pcs',
                 '165000.00',
                 '182000.00',
+                '227700.00',
                 '198000.00',
                 '3',
                 'serial',
@@ -78,6 +87,7 @@ class ProductBulkController extends Controller
                 'SN-TV55-000101|SN-TV55-000102',
                 '',
                 '',
+                '1',
                 '1',
             ];
             $rows[] = [
@@ -88,11 +98,15 @@ class ProductBulkController extends Controller
                 'Apple iPhone 15 Pro - 256GB Titanium Black',
                 'APL-IP15P-BLK-256',
                 '194253900101',
+                'A2848',
+                'ProRes OLED Flagship Smartphone',
+                '12 Months',
                 'Mobile Phones',
                 'Apple',
                 'pcs',
                 '345000.00',
                 '368000.00',
+                '454250.00',
                 '395000.00',
                 '2',
                 'serial',
@@ -101,6 +115,7 @@ class ProductBulkController extends Controller
                 '35890112000101|35890112000102|35890112000103',
                 '',
                 '',
+                '1',
                 '1',
             ];
             $rows[] = [
@@ -111,11 +126,15 @@ class ProductBulkController extends Controller
                 'Apple iPhone 15 Pro - 512GB Natural Titanium',
                 'APL-IP15P-NAT-512',
                 '194253900102',
+                'A2848',
+                'ProRes OLED Flagship Smartphone 512GB',
+                '12 Months',
                 'Mobile Phones',
                 'Apple',
                 'pcs',
                 '410000.00',
                 '435000.00',
+                '538200.00',
                 '468000.00',
                 '2',
                 'serial',
@@ -124,6 +143,7 @@ class ProductBulkController extends Controller
                 '35890112000201|35890112000202',
                 '',
                 '',
+                '1',
                 '1',
             ];
             $rows[] = [
@@ -134,11 +154,15 @@ class ProductBulkController extends Controller
                 'Philips 1.5L Stainless Electric Kettle',
                 'PHI-KTL-HD9306',
                 '8710103821014',
+                'HD9306/02',
+                'Food-grade stainless steel fast-boil kettle',
+                '12 Months',
                 'Home Appliances',
                 'Philips',
                 'pcs',
                 '7200.00',
                 '8100.00',
+                '10925.00',
                 '9500.00',
                 '10',
                 'batch',
@@ -147,6 +171,7 @@ class ProductBulkController extends Controller
                 '',
                 'LOT-PHI-2026Q4',
                 '2028-12-31',
+                '1',
                 '1',
             ];
         }
@@ -179,23 +204,40 @@ class ProductBulkController extends Controller
         $payload = $r->validate([
             'items' => 'required|array|min:1|max:500',
             'items.*.product_mode' => 'nullable|in:single,variant',
-            'items.*.parent_product_id' => 'nullable|integer',
+            'items.*.parent_product_id' => 'nullable|integer|exists:products,id',
             'items.*.parent_sku' => 'nullable|string|max:60',
             'items.*.parent_name' => 'nullable|string|max:255',
             'items.*.variant_attributes' => 'nullable|array|max:20',
+            'items.*.variant_attributes.*' => 'nullable|string|max:100',
             'items.*.name' => 'nullable|string|max:255',
             'items.*.sku' => 'nullable|string|max:60',
             'items.*.barcode' => 'nullable|string|max:80',
-            'items.*.cash_price' => 'nullable|numeric|min:0|max:99999999',
-            'items.*.cost_price' => 'nullable|numeric|min:0|max:99999999',
+            'items.*.model_number' => 'nullable|string|max:120',
+            'items.*.description' => 'nullable|string|max:4000',
+            'items.*.warranty_period' => 'nullable|string|max:60',
+            'items.*.category_id' => 'nullable|integer|exists:categories,id',
+            'items.*.category_name' => 'nullable|string|max:255',
+            'items.*.brand_id' => 'nullable|integer|exists:brands,id',
+            'items.*.brand_name' => 'nullable|string|max:255',
+            'items.*.unit' => 'nullable|string|max:20',
+            'items.*.cash_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.cost_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.wholesale_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.installment_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.reorder_level' => 'nullable|numeric|min:0|max:99999999|decimal:0,3',
             'items.*.tracking_mode' => 'nullable|in:none,serial,batch',
-            'items.*.stock' => 'nullable|numeric|min:0|max:99999999',
-            'items.*.location_id' => 'nullable|integer',
-            'items.*.warehouse_id' => 'nullable|integer',
+            'items.*.stock' => 'nullable|numeric|min:0|max:99999999|decimal:0,3',
+            'items.*.location_id' => 'nullable|integer|exists:inventory_locations,id',
+            'items.*.warehouse_id' => 'nullable|integer|exists:warehouses,id',
             'items.*.warehouse_code' => 'nullable|string|max:60',
             'items.*.serials' => 'nullable|array|max:10000',
             'items.*.serials.*' => 'nullable|string|max:100',
             'items.*.auto_generate_serials' => 'nullable|boolean',
+            'items.*.batch_number' => 'nullable|string|max:80',
+            'items.*.batch_expires_on' => 'nullable|date_format:Y-m-d',
+            'items.*.tax_rate_id' => 'nullable|integer|exists:tax_rates,id',
+            'items.*.active' => 'nullable|boolean',
+            'items.*.pos_eligible' => 'nullable|boolean',
         ]);
 
         $items = $payload['items'];
@@ -226,6 +268,9 @@ class ProductBulkController extends Controller
             'items.*.name' => 'required|string|max:255',
             'items.*.sku' => 'required|string|max:60',
             'items.*.barcode' => 'nullable|string|max:80',
+            'items.*.model_number' => 'nullable|string|max:120',
+            'items.*.description' => 'nullable|string|max:4000',
+            'items.*.warranty_period' => 'nullable|string|max:60',
             'items.*.category_id' => 'nullable|integer|exists:categories,id',
             'items.*.category_name' => 'nullable|string|max:255',
             'items.*.brand_id' => 'nullable|integer|exists:brands,id',
@@ -233,6 +278,7 @@ class ProductBulkController extends Controller
             'items.*.unit' => 'required|string|max:20',
             'items.*.cost_price' => 'required|numeric|min:0|max:99999999|decimal:0,2',
             'items.*.wholesale_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
+            'items.*.installment_price' => 'nullable|numeric|min:0|max:99999999|decimal:0,2',
             'items.*.cash_price' => 'required|numeric|min:0|max:99999999|decimal:0,2',
             'items.*.reorder_level' => 'sometimes|numeric|min:0|max:99999999|decimal:0,3',
             'items.*.tracking_mode' => 'sometimes|in:none,serial,batch',
@@ -247,6 +293,7 @@ class ProductBulkController extends Controller
             'items.*.batch_expires_on' => 'nullable|date_format:Y-m-d',
             'items.*.tax_rate_id' => 'nullable|integer|exists:tax_rates,id',
             'items.*.active' => 'sometimes|boolean',
+            'items.*.pos_eligible' => 'sometimes|boolean',
         ]);
 
         $actor = $r->user();
@@ -388,10 +435,16 @@ class ProductBulkController extends Controller
                                     'sku' => $parentSku,
                                     'barcode' => null,
                                     'name' => $parentName,
+                                    'model_number' => isset($item['model_number']) && trim((string) $item['model_number']) !== '' ? trim((string) $item['model_number']) : null,
+                                    'description' => isset($item['description']) && trim((string) $item['description']) !== '' ? trim((string) $item['description']) : null,
+                                    'warranty_period' => isset($item['warranty_period']) && trim((string) $item['warranty_period']) !== '' ? trim((string) $item['warranty_period']) : null,
                                     'unit' => trim($item['unit']),
                                     'cost_price' => number_format((float) $item['cost_price'], 2, '.', ''),
                                     'wholesale_price' => isset($item['wholesale_price']) && $item['wholesale_price'] !== ''
                                         ? number_format((float) $item['wholesale_price'], 2, '.', '')
+                                        : null,
+                                    'installment_price' => isset($item['installment_price']) && $item['installment_price'] !== ''
+                                        ? number_format((float) $item['installment_price'], 2, '.', '')
                                         : null,
                                     'cash_price' => number_format((float) $item['cash_price'], 2, '.', ''),
                                     'reorder_level' => number_format((float) ($item['reorder_level'] ?? 3), 3, '.', ''),
@@ -399,6 +452,7 @@ class ProductBulkController extends Controller
                                     'batch_tracked' => false,
                                     'tax_rate_id' => $item['tax_rate_id'] ?? null,
                                     'active' => $item['active'] ?? true,
+                                    'pos_eligible' => $item['pos_eligible'] ?? true,
                                 ]);
                                 $existingProductsBySku->put($parentSkuKey, $parentProduct);
                                 $parentCacheBySku[$parentSkuKey] = $parentProduct;
@@ -415,10 +469,16 @@ class ProductBulkController extends Controller
                         'sku' => $sku,
                         'barcode' => $barcode,
                         'name' => trim($item['name']),
+                        'model_number' => isset($item['model_number']) && trim((string) $item['model_number']) !== '' ? trim((string) $item['model_number']) : null,
+                        'description' => isset($item['description']) && trim((string) $item['description']) !== '' ? trim((string) $item['description']) : null,
+                        'warranty_period' => isset($item['warranty_period']) && trim((string) $item['warranty_period']) !== '' ? trim((string) $item['warranty_period']) : null,
                         'unit' => trim($item['unit']),
                         'cost_price' => number_format((float) $item['cost_price'], 2, '.', ''),
                         'wholesale_price' => isset($item['wholesale_price']) && $item['wholesale_price'] !== ''
                             ? number_format((float) $item['wholesale_price'], 2, '.', '')
+                            : null,
+                        'installment_price' => isset($item['installment_price']) && $item['installment_price'] !== ''
+                            ? number_format((float) $item['installment_price'], 2, '.', '')
                             : null,
                         'cash_price' => number_format((float) $item['cash_price'], 2, '.', ''),
                         'reorder_level' => number_format((float) ($item['reorder_level'] ?? 3), 3, '.', ''),
@@ -426,6 +486,7 @@ class ProductBulkController extends Controller
                         'batch_tracked' => $trackingMode === 'batch',
                         'tax_rate_id' => $item['tax_rate_id'] ?? null,
                         'active' => $item['active'] ?? true,
+                        'pos_eligible' => $item['pos_eligible'] ?? true,
                     ]);
 
                     $existingProductsBySku->put($skuKey, $product);
@@ -631,6 +692,9 @@ class ProductBulkController extends Controller
 
             if ($name === '') {
                 $errors[] = 'Product name is required.';
+            }
+            if (trim((string) ($item['unit'] ?? '')) === '') {
+                $errors[] = 'Unit of measure is required.';
             }
             if ($sku === '') {
                 $errors[] = 'SKU is required.';
