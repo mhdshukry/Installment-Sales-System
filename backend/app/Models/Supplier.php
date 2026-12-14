@@ -44,18 +44,13 @@ class Supplier extends Model
 
     public function getTotalPurchasedAttribute(): float
     {
-        $fullReceived = (float) (DB::table('purchases')
-            ->where('supplier_id', $this->id)
-            ->where('status', 'received')
-            ->sum('total') ?? 0);
+        $purchases = Purchase::where('supplier_id', $this->id)
+            ->whereIn('status', ['received', 'partial', 'short_closed'])
+            ->get();
 
-        $partialReceived = (float) (DB::table('purchase_receipts')
-            ->join('purchases', 'purchases.id', '=', 'purchase_receipts.purchase_id')
-            ->where('purchases.supplier_id', $this->id)
-            ->where('purchases.status', 'partial')
-            ->sum('purchase_receipts.total_received_value') ?? 0);
+        $sum = $purchases->sum(fn (Purchase $p) => (float) $p->payableTotal());
 
-        return round($fullReceived + $partialReceived, 2);
+        return round($sum, 2);
     }
 
     public function getTotalPaidAttribute(): float
