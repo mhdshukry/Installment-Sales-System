@@ -62,6 +62,25 @@ class SendSms implements ShouldQueue
             return;
         }
         $payload = json_decode($outbox->payload, true, flags: JSON_THROW_ON_ERROR);
+        if (! isset($payload['name'])) {
+            $payload['name'] = $payload['customer_name'] ?? $customer->name ?? 'Valued Customer';
+        }
+        if (! isset($payload['customer_name'])) {
+            $payload['customer_name'] = $payload['name'];
+        }
+        if (isset($payload['account']) && ! isset($payload['agreement_no'])) {
+            $payload['agreement_no'] = $payload['account'];
+        } elseif (isset($payload['agreement_no']) && ! isset($payload['account'])) {
+            $payload['account'] = $payload['agreement_no'];
+        }
+        if (isset($payload['amount']) && ! isset($payload['amount_due'])) {
+            $payload['amount_due'] = $payload['amount'];
+        } elseif (isset($payload['amount_due']) && ! isset($payload['amount'])) {
+            $payload['amount'] = $payload['amount_due'];
+        }
+        if (! isset($payload['support_phone'])) {
+            $payload['support_phone'] = (string) (DB::table('system_settings')->where('key', 'support_phone')->value('value') ?? 'Hotline');
+        }
         $replace = [];
         foreach ($payload as $key => $value) {
             if (is_scalar($value)) {
