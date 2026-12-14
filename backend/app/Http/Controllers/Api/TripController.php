@@ -28,7 +28,8 @@ class TripController extends Controller
             $query->whereHas('staff', fn ($q) => $q->where('users.id', $r->user()->id));
         }
 
-        $paginated = $query->latest('id')->paginate(50);
+        $perPage = min(100, max(1, $r->integer('per_page', 50)));
+        $paginated = $query->latest('id')->paginate($perPage);
         $this->enrichTripMetrics($paginated->items());
 
         return $paginated;
@@ -115,6 +116,14 @@ class TripController extends Controller
             ->get()
             ->keyBy('trip_id');
 
+        $tripCollectionTotals = DB::table('installment_payments as ip')
+            ->whereIn('ip.trip_id', $tripIds)
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as pr')->whereColumn('pr.installment_payment_id', 'ip.id'))
+            ->selectRaw('ip.trip_id, COALESCE(SUM(ip.amount), 0) as installment_collected_total')
+            ->groupBy('ip.trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
         $visitCounts = DB::table('trip_stop_visits')
             ->whereIn('trip_id', $tripIds)
             ->where('visited', true)
@@ -132,6 +141,13 @@ class TripController extends Controller
                 ->keyBy('route_id')
             : collect();
 
+        $lastGpsByTrip = DB::table('gps_locations')
+            ->whereIn('trip_id', $tripIds)
+            ->selectRaw('trip_id, MAX(captured_at) as last_gps_at')
+            ->groupBy('trip_id')
+            ->get()
+            ->keyBy('trip_id');
+
         foreach ($trips as $trip) {
             $disc = $discCounts->get($trip->id);
             $trip->setAttribute('discrepancies_count', (int) ($disc->total_count ?? 0));
@@ -141,7 +157,9 @@ class TripController extends Controller
                 fn ($line) => (float) ($line->quantity ?? 0) * (float) ($line->product->cash_price ?? 0)
             );
             $soldValue = (float) ($salesTotals->get($trip->id)->sold_total ?? 0);
-            $collectedValue = (float) ($collectedTotals->get($trip->id)->collected_total ?? 0);
+            $salePaidValue = (float) ($collectedTotals->get($trip->id)->collected_total ?? 0);
+            $installmentCollectedValue = (float) ($tripCollectionTotals->get($trip->id)->installment_collected_total ?? 0);
+            $collectedValue = $salePaidValue + $installmentCollectedValue;
 
             $planningStops = is_array($trip->route?->planning['stops'] ?? null)
                 ? count($trip->route->planning['stops'])
@@ -153,12 +171,23 @@ class TripController extends Controller
                 ? (int) min(100, round(($completedStops / $totalStops) * 100))
                 : 0;
 
+            $lastGpsAt = $lastGpsByTrip->get($trip->id)->last_gps_at ?? null;
+            $gpsStatus = 'offline';
+            if ($trip->status === 'in_progress' && $lastGpsAt) {
+                $ageMinutes = now()->diffInMinutes(\Carbon\Carbon::parse($lastGpsAt));
+                $gpsStatus = $ageMinutes <= 15 ? 'online' : 'delayed';
+            } elseif ($lastGpsAt) {
+                $gpsStatus = 'offline';
+            }
+
             $trip->setAttribute('loaded_value', round($loadedValue, 2));
             $trip->setAttribute('sold_value', round($soldValue, 2));
             $trip->setAttribute('collected_value', round($collectedValue, 2));
             $trip->setAttribute('total_stops', $totalStops);
             $trip->setAttribute('completed_stops', $completedStops);
             $trip->setAttribute('progress_percent', $progressPercent);
+            $trip->setAttribute('last_gps_at', $lastGpsAt);
+            $trip->setAttribute('gps_status', $gpsStatus);
         }
     }
 
@@ -280,6 +309,8 @@ class TripController extends Controller
             'status' => $trip->status,
             'opening_mileage' => $trip->opening_mileage,
             'closing_mileage' => $trip->closing_mileage,
+            'gate_pass' => $trip->gate_pass,
+            'unloading_meta' => $trip->unloading_meta,
             'sellable_items' => $items,
             'unloading_items' => $unloadingItems,
         ];
@@ -288,7 +319,8 @@ class TripController extends Controller
     public function store(Request $r, TripService $service)
     {
         $data = $r->validate(['vehicle_id' => 'required|integer|exists:vehicles,id', 'warehouse_id' => 'required|integer|exists:warehouses,id', 'route_id' => 'required|integer|exists:routes,id',
-            'scheduled_date' => 'required|date_format:Y-m-d|after_or_equal:today', 'staff_ids' => 'required|array|min:1|max:20', 'staff_ids.*' => 'required|integer|distinct|exists:users,id', 'idempotency_key' => 'required|uuid']);
+            'scheduled_date' => 'required|date_format:Y-m-d|after_or_equal:today', 'staff_ids' => 'required|array|min:1|max:20', 'staff_ids.*' => 'required|integer|distinct|exists:users,id',
+            'gate_pass' => 'nullable|array', 'idempotency_key' => 'required|uuid']);
 
         return response()->json($service->create($r->user(), $data), 201);
     }
@@ -316,11 +348,14 @@ class TripController extends Controller
         if (in_array($action, ['start', 'end'])) {
             $rules['mileage'] = 'required|integer|min:0|max:99999999';
         }
+        if (in_array($action, ['load', 'submit'])) {
+            $rules['gate_pass'] = 'nullable|array';
+        }
         if (in_array($action, ['load', 'unload'])) {
             $rules += ['items' => $action === 'load' ? 'required|array|min:1|max:100' : 'present|array|max:100', 'items.*.product_id' => 'required|integer|distinct|exists:products,id',
                 'items.*.quantity' => $action === 'load' ? 'required|numeric|gt:0|max:100000|decimal:0,3' : 'required|numeric|min:0|max:100000|decimal:0,3'];
             $rules += \App\Support\TrackingRules::for('items.*.tracking');
-            if($action==='unload') $rules += ['items.*.damaged'=>'sometimes|numeric|min:0|max:100000|decimal:0,3','items.*.reason'=>'nullable|string|max:2000']+\App\Support\TrackingRules::for('items.*.damaged_tracking');
+            if($action==='unload') $rules += ['items.*.damaged'=>'sometimes|numeric|min:0|max:100000|decimal:0,3','items.*.reason'=>'nullable|string|max:2000','unloading_meta'=>'nullable|array']+\App\Support\TrackingRules::for('items.*.damaged_tracking');
         }
 
         return response()->json($service->transition($r->user(), $id, $action, $r->validate($rules)));
