@@ -183,6 +183,37 @@ class TripService
                     $reconciliation = DB::table('unload_reconciliations')->where('trip_id', $id)->first();
                     abort_if(DB::table('trip_discrepancies')->where('trip_id',$id)->where('status','<>','approved')->exists(),409,'Investigate and independently approve every discrepancy before closure.');
                     abort_if($reconciliation->created_by === $actor->id && ! ($actor->hasRole('Super Administrator') && ! app()->runningUnitTests()), 403, 'A different supervisor must approve unloading.');
+                    abort_if(
+                        DB::table('cash_transfers')
+                            ->where('trip_id', $id)
+                            ->where('status', 'pending_approval')
+                            ->exists(),
+                        409,
+                        'Pending Trip Cashier Handover (TCHV) / bank deposit must be approved before closing this trip.'
+                    );
+                    $tripCashSales = (float) DB::table('sale_payments as sp')
+                        ->join('sales as s', 's.id', '=', 'sp.sale_id')
+                        ->where('s.trip_id', $id)
+                        ->where('s.status', 'posted')
+                        ->where('sp.method', 'cash')
+                        ->sum('sp.amount');
+                    $tripCashCollections = (float) DB::table('installment_payments as ip')
+                        ->where('ip.trip_id', $id)
+                        ->where('ip.method', 'cash')
+                        ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as pr')->whereColumn('pr.installment_payment_id', 'ip.id'))
+                        ->sum('ip.amount');
+                    $collectedFieldCash = round($tripCashSales + $tripCashCollections, 2);
+                    if ($collectedFieldCash > 0.0) {
+                        $approvedHandoverTotal = (float) DB::table('cash_transfers')
+                            ->where('trip_id', $id)
+                            ->where('status', 'approved')
+                            ->sum('amount');
+                        abort_if(
+                            ($approvedHandoverTotal + 0.01) < $collectedFieldCash,
+                            409,
+                            'Approved Trip Cashier Handover (TCHV) or bank deposit for collected field cash (Rs. '.number_format($collectedFieldCash, 2).') is required before closing this trip.'
+                        );
+                    }
                     InventoryLocation::whereIn('id', [$source->id, $vehicleLocation->id])->orderBy('id')->lockForUpdate()->get();
                     foreach (DB::table('unload_lines')->where('unload_reconciliation_id', $reconciliation->id)->orderBy('product_id')->get() as $line) {
                         $qty = Decimal::scaled($line->counted, 3);
