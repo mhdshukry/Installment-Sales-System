@@ -39,8 +39,18 @@ class TripService
             foreach ($data['staff_ids'] as $id) {
                 abort_unless(User::whereKey($id)->where('active', true)->whereHas('branches', fn ($q) => $q->where('branches.id', $vehicle->branch_id))->exists(), 422, 'Staff must be active branch members.');
             }
-            $trip = Trip::create(['reference' => (string) Str::uuid(), 'branch_id' => $vehicle->branch_id, 'vehicle_id' => $vehicle->id, 'active_vehicle_id' => $vehicle->id,
-                'warehouse_id' => $warehouse->id, 'route_id' => $route->id, 'created_by' => $actor->id, 'scheduled_date' => $data['scheduled_date'], 'status' => 'draft']);
+            $trip = Trip::create([
+                'reference' => app(DocumentNumberService::class)->next($vehicle->branch_id, 'TRP'),
+                'branch_id' => $vehicle->branch_id,
+                'vehicle_id' => $vehicle->id,
+                'active_vehicle_id' => $vehicle->id,
+                'warehouse_id' => $warehouse->id,
+                'route_id' => $route->id,
+                'created_by' => $actor->id,
+                'scheduled_date' => $data['scheduled_date'],
+                'status' => 'draft',
+                'gate_pass' => $data['gate_pass'] ?? null,
+            ]);
             $trip->staff()->sync($data['staff_ids']);
             app(AuditService::class)->record($actor->id, $trip->branch_id, 'trips.create', 'trip', $trip->id);
 
@@ -78,11 +88,17 @@ class TripService
                     foreach ($data['items'] as $item) {
                         $trip->manifest()->create($item);
                     }
+                    if (! empty($data['gate_pass']) && is_array($data['gate_pass'])) {
+                        $trip->gate_pass = array_merge($trip->gate_pass ?? [], $data['gate_pass']);
+                    }
                     $trip->loaded_by = $actor->id;
                     $trip->status = 'loading';
                     break;
                 case 'submit':
                     abort_unless($trip->status === 'loading' && $trip->manifest()->exists(), 409, 'Load items before submission.');
+                    if (! empty($data['gate_pass']) && is_array($data['gate_pass'])) {
+                        $trip->gate_pass = array_merge($trip->gate_pass ?? [], $data['gate_pass']);
+                    }
                     $trip->submitted_by = $actor->id;
                     $trip->status = 'awaiting_approval';
                     break;
@@ -156,6 +172,9 @@ class TripService
                         if($variance!==0 || $damaged>0) abort_unless(strlen(trim($line['reason']??''))>=5,422,'Explain every shortage, excess or damaged item.');
                         $lineId=DB::table('unload_lines')->insertGetId(['unload_reconciliation_id' => $reconciliation, 'product_id' => $product, 'expected' => Decimal::format($qty, 3), 'counted' => Decimal::format($actual, 3), 'damaged' => Decimal::format($damaged, 3), 'reason' => $line['reason'] ?? null,'tracking'=>json_encode(['good'=>$line['tracking']??[],'damaged'=>$line['damaged_tracking']??[]],JSON_THROW_ON_ERROR)]);
                         if($variance!==0 || $damaged>0) DB::table('trip_discrepancies')->insert(['trip_id'=>$id,'unload_line_id'=>$lineId,'missing'=>Decimal::format(max(0,-$variance),3),'excess'=>Decimal::format(max(0,$variance),3),'damaged'=>Decimal::format($damaged,3),'reason'=>$line['reason'],'status'=>'open','created_at'=>now(),'updated_at'=>now()]);
+                    }
+                    if (! empty($data['unloading_meta']) && is_array($data['unloading_meta'])) {
+                        $trip->unloading_meta = $data['unloading_meta'];
                     }
                     $trip->status = 'reconciling';
                     break;
