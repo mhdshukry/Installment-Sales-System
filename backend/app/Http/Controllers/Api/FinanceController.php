@@ -130,7 +130,7 @@ class FinanceController extends Controller
         return response()->json($keys->run($r->user(), 'supplier_payments.create', $data['idempotency_key'], ['purchase_id' => $id] + $data, function () use ($r, $id, $data) {
             $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
             BranchAccess::ensure($r->user(), $purchase->branch_id);
-            abort_unless(in_array($purchase->status, ['partial', 'received'], true), 422, 'Receive goods before recording supplier payment.');
+            abort_unless(in_array($purchase->status, ['partial', 'received', 'short_closed'], true), 422, 'Receive goods before recording supplier payment.');
             $payableTotal = $purchase->payableTotal();
             $committed = DB::table('supplier_payments')->where('purchase_id', $id)->whereIn('status', ['pending', 'approved'])->sum('amount');
             abort_if(Decimal::scaled((string) $committed) + Decimal::scaled((string) $data['amount']) > Decimal::scaled($payableTotal), 422, 'Payment exceeds uncommitted received purchase balance.');
