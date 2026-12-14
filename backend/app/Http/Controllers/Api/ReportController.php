@@ -3,8 +3,11 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\DeliveryRoute;
 use App\Services\AuditService;
 use App\Support\BranchAccess;
+use App\Support\RouteCityMatcher;
+use App\Support\SystemPolicy;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -19,7 +22,11 @@ class ReportController extends Controller
             'from' => 'nullable|date_format:Y-m-d',
             'to' => 'nullable|date_format:Y-m-d|after_or_equal:from',
             'sales_method' => 'nullable|string',
+            'period' => 'nullable|string|max:40',
         ]);
+        if (($data['period'] ?? null) === 'fiscal_ytd' && empty($data['from'])) {
+            $data['from'] = SystemPolicy::fiscalYearStartDate($data['to'] ?? null);
+        }
         if (! empty($data['branch_id'])) {
             BranchAccess::ensure($r->user(), (int) $data['branch_id']);
         }
@@ -581,6 +588,8 @@ class ReportController extends Controller
             'total_expenses' => $totalExpenses,
             'net_profit' => $netProfit,
             'net_margin_percent' => $netMarginPercent,
+            'fiscal_year_start' => SystemPolicy::get('fiscal_year_start', '01-01'),
+            'fiscal_ytd_start' => SystemPolicy::fiscalYearStartDate($data['to'] ?? null),
         ];
 
         return response()->json([
@@ -1434,7 +1443,7 @@ class ReportController extends Controller
                     'v.fee_paid',
                     'v.outstanding',
                     'a.document_number as account_number',
-                    'a.principal as total_price',
+                    DB::raw('(a.principal + a.deposit) as total_price'),
                     'a.principal as financed_amount',
                     'a.deposit as deposit_paid',
                     'a.status as account_status',
@@ -1486,7 +1495,7 @@ class ReportController extends Controller
                     'v.customer_id',
                     'v.outstanding',
                     'a.document_number as account_number',
-                    'a.principal as total_price',
+                    DB::raw('(a.principal + a.deposit) as total_price'),
                     'a.principal as financed_amount',
                     'a.interest',
                     DB::raw('(a.principal + a.interest) as total_financed'),
@@ -1619,7 +1628,142 @@ class ReportController extends Controller
 
     public function index(Request $r, string $type)
     {
-        return $this->query($r, $type)->paginate($r->integer('per_page', 25));
+        $paginated = $this->query($r, $type)->paginate($r->integer('per_page', 25));
+        if (in_array($type, ['dues', 'arrears'], true)) {
+            $this->enrichDuesAndArrearsRows($paginated->getCollection());
+        }
+
+        return $paginated;
+    }
+
+    /**
+     * Resolve real collector_name and route_name for dues and arrears schedule rows.
+     */
+    private function enrichDuesAndArrearsRows(\Illuminate\Support\Collection $rows): void
+    {
+        if ($rows->isEmpty()) {
+            return;
+        }
+
+        $accountIds = $rows->pluck('installment_account_id')->filter()->unique()->values()->all();
+        $customerIds = $rows->pluck('customer_id')->filter()->unique()->values()->all();
+        $branchIds = $rows->pluck('branch_id')->filter()->unique()->values()->all();
+
+        $accountMeta = $accountIds !== []
+            ? DB::table('installment_accounts as a')
+                ->leftJoin('sales as s', 's.id', '=', 'a.sale_id')
+                ->leftJoin('users as seller', 'seller.id', '=', 's.created_by')
+                ->leftJoin('trips as tr', 'tr.id', '=', 's.trip_id')
+                ->leftJoin('routes as rt', 'rt.id', '=', 'tr.route_id')
+                ->whereIn('a.id', $accountIds)
+                ->get([
+                    'a.id',
+                    's.trip_id',
+                    'seller.name as seller_name',
+                    'tr.route_id as sale_route_id',
+                    'rt.name as sale_route_name',
+                ])
+                ->keyBy('id')
+            : collect();
+
+        $pinnedRoutesByCustomer = $customerIds !== []
+            ? DB::table('route_stops as rs')
+                ->join('routes as rt', 'rt.id', '=', 'rs.route_id')
+                ->whereIn('rs.customer_id', $customerIds)
+                ->orderByDesc('rs.id')
+                ->get(['rs.customer_id', 'rt.id as route_id', 'rt.name as route_name'])
+                ->unique('customer_id')
+                ->keyBy('customer_id')
+            : collect();
+
+        $saleTripIds = $accountMeta->pluck('trip_id')->filter()->unique()->values()->all();
+        $tripCollectorsByTrip = $saleTripIds !== []
+            ? DB::table('trip_staff as ts')
+                ->join('users as u', 'u.id', '=', 'ts.user_id')
+                ->whereIn('ts.trip_id', $saleTripIds)
+                ->orderByDesc('ts.id')
+                ->pluck('u.name', 'ts.trip_id')
+                ->all()
+            : [];
+
+        $lastCollectorByAccount = $accountIds !== []
+            ? DB::table('installment_payments as ip')
+                ->join('users as u', 'u.id', '=', 'ip.actor_id')
+                ->whereIn('ip.installment_account_id', $accountIds)
+                ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as pr')->whereColumn('pr.installment_payment_id', 'ip.id'))
+                ->orderByDesc('ip.id')
+                ->pluck('u.name', 'ip.installment_account_id')
+                ->all()
+            : [];
+
+        $routesByBranch = $branchIds !== []
+            ? DeliveryRoute::where('active', true)
+                ->whereIn('branch_id', $branchIds)
+                ->get()
+                ->groupBy('branch_id')
+            : collect();
+
+        $routeIds = $routesByBranch->flatten()->pluck('id')
+            ->merge($pinnedRoutesByCustomer->pluck('route_id'))
+            ->merge($accountMeta->pluck('sale_route_id'))
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        $activeTripCollectorsByRoute = $routeIds !== []
+            ? DB::table('trips as tr')
+                ->join('trip_staff as ts', 'ts.trip_id', '=', 'tr.id')
+                ->join('users as u', 'u.id', '=', 'ts.user_id')
+                ->whereIn('tr.route_id', $routeIds)
+                ->whereIn('tr.status', ['in_progress', 'ready', 'loading', 'planned'])
+                ->orderByDesc('tr.id')
+                ->pluck('u.name', 'tr.route_id')
+                ->all()
+            : [];
+
+        $routeStopsCache = [];
+        foreach ($routesByBranch->flatten() as $rt) {
+            $routeStopsCache[$rt->id] = RouteCityMatcher::extractRouteStops($rt);
+        }
+
+        foreach ($rows as $row) {
+            $acc = $accountMeta->get($row->installment_account_id);
+            $pinned = $pinnedRoutesByCustomer->get($row->customer_id);
+
+            $routeId = $pinned?->route_id ?? $acc?->sale_route_id ?? null;
+            $routeName = $pinned?->route_name ?? $acc?->sale_route_name ?? null;
+
+            if (! $routeId && isset($row->branch_id)) {
+                foreach ($routesByBranch->get($row->branch_id, collect()) as $rt) {
+                    $stops = $routeStopsCache[$rt->id] ?? [];
+                    if (RouteCityMatcher::matchCustomer($stops, $row->customer_address ?? null) !== null) {
+                        $routeId = $rt->id;
+                        $routeName = $rt->name;
+                        break;
+                    }
+                }
+            }
+
+            $collectorName = ($routeId && isset($activeTripCollectorsByRoute[$routeId]))
+                ? $activeTripCollectorsByRoute[$routeId]
+                : (($acc?->trip_id && isset($tripCollectorsByTrip[$acc->trip_id]))
+                    ? $tripCollectorsByTrip[$acc->trip_id]
+                    : ($lastCollectorByAccount[$row->installment_account_id]
+                        ?? $acc?->seller_name
+                        ?? 'Unassigned'));
+
+            $row->collector_name = $collectorName;
+            $row->route_name = $routeName ?: 'Not assigned';
+            $dueDate = substr((string) ($row->due_date ?? ''), 0, 10);
+            if ($dueDate !== '') {
+                $grace = SystemPolicy::effectiveGraceElapsed($dueDate);
+                $row->grace_period_days = $grace['grace_days'];
+                $row->grace_period_base = $grace['grace_base'];
+                $row->effective_days_overdue = $grace['elapsed'];
+                $row->estimated_penalty = SystemPolicy::computeLatePenalty((float) ($row->outstanding ?? 0), $dueDate);
+            }
+        }
     }
 
     public function csv(Request $r, string $type)
