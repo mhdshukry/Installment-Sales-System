@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Branch;
+use App\Support\SystemPolicy;
 use Illuminate\Support\Facades\DB;
 
 class DocumentNumberService
@@ -12,7 +13,7 @@ class DocumentNumberService
         if (DB::transactionLevel() === 0) {
             throw new \LogicException('Number allocation requires a transaction.');
         }
-        if (! in_array($kind, ['INV', 'AGR', 'RCT', 'PUR', 'QTN', 'POR', 'SRV', 'WAR', 'CLM'], true)) {
+        if (! in_array($kind, ['INV', 'AGR', 'RCT', 'PUR', 'QTN', 'POR', 'SRV', 'WAR', 'CLM', 'TRP', 'CUST', 'GRN'], true)) {
             throw new \InvalidArgumentException('Invalid document kind.');
         }
         Branch::whereKey($branch)->lockForUpdate()->firstOrFail();
@@ -25,6 +26,17 @@ class DocumentNumberService
             DB::table('document_sequences')->insert($key + ['value' => $value]);
         }
 
-        return sprintf('%s-%d-%d-%08d', $kind, $branch, now()->year, $value);
+        $settingKey = match ($kind) {
+            'INV' => 'invoice_prefix',
+            'AGR' => 'agreement_prefix',
+            'QTN' => 'quotation_prefix',
+            'TRP' => 'trip_prefix',
+            'CUST' => 'customer_prefix',
+            'GRN' => 'grn_prefix',
+            default => null,
+        };
+        $prefix = $settingKey ? SystemPolicy::prefix($settingKey, $kind) : $kind;
+
+        return sprintf('%s-%d-%d-%08d', $prefix, $branch, now()->year, $value);
     }
 }
