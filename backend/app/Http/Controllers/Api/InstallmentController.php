@@ -16,6 +16,7 @@ use App\Services\InstallmentAdjustmentService;
 use App\Support\BranchAccess;
 use App\Support\Decimal;
 use App\Support\RouteCityMatcher;
+use App\Support\SystemPolicy;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +25,22 @@ use Illuminate\Validation\Rule;
 
 class InstallmentController extends Controller
 {
+    private function enforceSchemePolicy(int $installments, string $frequency, float $minDepositPercent): void
+    {
+        if (SystemPolicy::has('max_installment_tenor_months')) {
+            $maxMonths = SystemPolicy::int('max_installment_tenor_months', 24);
+            if ($maxMonths > 0 && SystemPolicy::equivalentMonths($installments, $frequency) > $maxMonths + 0.0001) {
+                abort(422, "Installment scheme tenor exceeds the system policy maximum of {$maxMonths} month(s).");
+            }
+        }
+        if (SystemPolicy::has('min_down_payment_percent')) {
+            $minPolicyDeposit = SystemPolicy::float('min_down_payment_percent', 0.0);
+            if ($minPolicyDeposit > 0 && $minDepositPercent + 0.0001 < $minPolicyDeposit) {
+                abort(422, sprintf('Minimum deposit percent cannot be lower than the configured policy floor of %.2f%%.', $minPolicyDeposit));
+            }
+        }
+    }
+
     public function schemes()
     {
         Gate::authorize('installments.view');
@@ -59,6 +76,14 @@ class InstallmentController extends Controller
         ]);
 
         return DB::transaction(function () use ($r, $data) {
+            $hasVersion = isset($data['interest_method']) || isset($data['installments']);
+            if ($hasVersion) {
+                $this->enforceSchemePolicy(
+                    (int) ($data['installments'] ?? 12),
+                    (string) ($data['frequency'] ?? 'monthly'),
+                    (float) ($data['minimum_deposit_percent'] ?? 20)
+                );
+            }
             $scheme = InstallmentScheme::create([
                 'name' => $data['name'],
                 'description' => $data['description'] ?? null,
@@ -119,6 +144,10 @@ class InstallmentController extends Controller
             $hasVersionChanges = isset($data['interest_method']) || isset($data['period_interest_rate']) || isset($data['installments']) || isset($data['frequency']) || isset($data['minimum_deposit_percent']);
             if ($hasVersionChanges) {
                 $latest = $scheme->versions()->orderByDesc('version')->first();
+                $nextInstallments = (int) ($data['installments'] ?? ($latest?->installments ?? 12));
+                $nextFrequency = (string) ($data['frequency'] ?? ($latest?->frequency ?? 'monthly'));
+                $nextMinDeposit = (float) ($data['minimum_deposit_percent'] ?? ($latest?->minimum_deposit_percent ?? 20));
+                $this->enforceSchemePolicy($nextInstallments, $nextFrequency, $nextMinDeposit);
                 $interestMethod = $data['interest_method'] ?? ($latest?->interest_method ?? 'flat');
                 $rate = $interestMethod === 'zero' ? 0 : ($data['period_interest_rate'] ?? ($latest?->period_interest_rate ?? 0));
                 $versionNumber = ($scheme->versions()->max('version') ?? 0) + 1;
@@ -166,6 +195,11 @@ class InstallmentController extends Controller
         $data = $r->validate(['interest_method' => 'required|in:zero,flat,reducing_equal_principal', 'period_interest_rate' => 'required|numeric|min:0|max:100|decimal:0,4',
             'installments' => 'required|integer|min:1|max:360', 'frequency' => 'required|in:daily,weekly,fortnightly,monthly', 'minimum_deposit_percent' => 'required|numeric|min:0|max:99.99|decimal:0,4']);
         abort_if($data['interest_method'] === 'zero' && Decimal::scaled((string) $data['period_interest_rate'], 4) !== 0, 422, 'Zero-interest schemes must use a zero rate.');
+        $this->enforceSchemePolicy(
+            (int) $data['installments'],
+            (string) $data['frequency'],
+            (float) $data['minimum_deposit_percent']
+        );
 
         return DB::transaction(function () use ($r, $scheme, $data) {
             $record = InstallmentScheme::whereKey($scheme)->lockForUpdate()->firstOrFail();
@@ -660,6 +694,10 @@ class InstallmentController extends Controller
             $query->whereHas('account', fn ($q) => $q->where('customer_id', $cid));
         }
 
+        if ($r->filled('trip_id')) {
+            $query->where('trip_id', $r->integer('trip_id'));
+        }
+
         $perPage = max(1, min(200, (int) $r->query('per_page', 100)));
         $payments = $query->paginate($perPage);
 
@@ -670,6 +708,7 @@ class InstallmentController extends Controller
 
             $p->receipt_number = $p->document_number ?: "RCT-{$p->id}";
             $p->account_number = $acc?->document_number ?: "AGR-{$p->installment_account_id}";
+            $p->branch_id = $acc?->branch_id;
             $p->customer_name = $customer?->name ?? 'Customer';
             $p->customer_phone = $customer?->phone ?? '';
             $p->customer_nic = $customer?->identity_number ?? '';
@@ -694,8 +733,14 @@ class InstallmentController extends Controller
 
     public function collect(Request $r, int $id, InstallmentService $service)
     {
-        $data = $r->validate(['amount' => 'required|numeric|gt:0|max:99999999|decimal:0,2', 'method' => 'required|in:cash,card,bank_transfer',
-            'external_reference' => 'nullable|required_if:method,card,bank_transfer|string|max:255', 'idempotency_key' => 'required|uuid']);
+        $data = $r->validate([
+            'amount' => 'required|numeric|gt:0|max:99999999|decimal:0,2',
+            'method' => 'required|in:cash,card,bank_transfer',
+            'external_reference' => 'nullable|required_if:method,card,bank_transfer|string|max:255',
+            'trip_id' => 'nullable|integer|exists:trips,id',
+            'notes' => 'nullable|string|max:2000',
+            'idempotency_key' => 'required|uuid',
+        ]);
 
         return response()->json($service->collect($r->user(), $id, $data), 201);
     }
@@ -766,7 +811,16 @@ class InstallmentController extends Controller
             $adj->remaining_payable = max(0, (float) bcsub((string) $currentBalance, (string) $adj->waiver_amount, 2));
             $adj->proposal_id = "WAV-{$adj->id}";
             $adj->approval_status = $adj->status;
-            $adj->waive_type = $adj->type;
+            $adj->waive_type = $payload['sub_type']
+                ?? ($adj->type === 'settlement'
+                    ? 'settlement_deal'
+                    : ($adj->type === 'waiver' ? 'partial_arrears' : $adj->type));
+            if ($adj->type === 'settlement') {
+                $adj->settlement_amount = isset($payload['settlement_amount'])
+                    ? (float) $payload['settlement_amount']
+                    : max(0, round($currentBalance - (float) $adj->waiver_amount, 2));
+                $adj->settlement_balance_after_rebate = max(0, round($currentBalance - (float) $adj->waiver_amount, 2));
+            }
             $adj->proposed_by = $adj->creator_name ?: 'System Officer';
             $adj->proposed_date = $adj->created_at;
             $adj->approved_date = $adj->updated_at;
