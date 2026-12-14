@@ -30,7 +30,12 @@ class DocumentController extends Controller
         Gate::authorize('documents.create');
         $record = Customer::findOrFail($customer);
         BranchAccess::ensure($r->user(), $record->branch_id);
-        $data = $r->validate(['type' => 'required|in:nic_front,nic_back,photo,supporting', 'file' => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120']);
+        $data = $r->validate([
+            'type' => 'required|in:nic_front,nic_back,photo,supporting',
+            'subtype' => 'nullable|string|max:64',
+            'label' => 'nullable|string|max:255',
+            'file' => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120',
+        ]);
         $file = $data['file'];
         $bytes = $file->get();
         $reference = (string) Str::uuid();
@@ -38,8 +43,18 @@ class DocumentController extends Controller
         abort_unless(Storage::disk('local')->put($path, Crypt::encryptString($bytes)), 500, 'Document storage failed.');
         try {
             return DB::transaction(function () use ($r, $record, $data, $file, $bytes, $reference, $path) {
-                $document = CustomerDocument::create(['reference' => $reference, 'customer_id' => $record->id, 'uploaded_by' => $r->user()->id, 'type' => $data['type'],
-                    'path' => $path, 'mime' => $file->getMimeType(), 'size' => strlen($bytes), 'sha256' => hash('sha256', $bytes)]);
+                $document = CustomerDocument::create([
+                    'reference' => $reference,
+                    'customer_id' => $record->id,
+                    'uploaded_by' => $r->user()->id,
+                    'type' => $data['type'],
+                    'subtype' => $data['subtype'] ?? null,
+                    'label' => $data['label'] ?? $file->getClientOriginalName(),
+                    'path' => $path,
+                    'mime' => $file->getMimeType(),
+                    'size' => strlen($bytes),
+                    'sha256' => hash('sha256', $bytes),
+                ]);
                 app(AuditService::class)->record($r->user()->id, $record->branch_id, 'documents.upload', 'document', $document->id);
 
                 return response()->json($document, 201);
