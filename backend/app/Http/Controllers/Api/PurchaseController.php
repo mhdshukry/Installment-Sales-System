@@ -18,8 +18,8 @@ class PurchaseController extends Controller
         $perPage = (int) $r->query('per_page', 50);
 
         $query = BranchAccess::query(Purchase::query(), $r->user())
-            ->with(['supplier:id,name,code', 'warehouse:id,name,code', 'creator:id,name', 'approver:id,name'])
-            ->withCount(['items', 'receipts']);
+            ->with(['supplier:id,name,code,phone', 'warehouse:id,name,code', 'creator:id,name', 'approver:id,name', 'items.product:id,name,sku,serial_tracked,batch_tracked', 'items.receiptItems'])
+            ->withCount(['items', 'receipts', 'returns']);
 
         if ($r->filled('branch_id')) {
             $bId = (int) $r->query('branch_id');
@@ -44,7 +44,19 @@ class PurchaseController extends Controller
         Gate::authorize('purchases.view');
 
         return BranchAccess::query(Purchase::query(), $r->user())
-            ->with(['items.product', 'items.receiptItems', 'supplier', 'warehouse', 'creator', 'approver', 'receipts.receiver:id,name', 'receipts.items.product:id,name,sku'])
+            ->with([
+                'items.product',
+                'items.receiptItems',
+                'supplier',
+                'warehouse',
+                'creator',
+                'approver',
+                'receipts.receiver:id,name',
+                'receipts.items.product:id,name,sku',
+                'returns.creator:id,name',
+                'returns.approver:id,name',
+                'returns.items.product:id,name,sku',
+            ])
             ->findOrFail($id);
     }
 
@@ -55,6 +67,7 @@ class PurchaseController extends Controller
             'supplier_id' => 'required|integer|exists:suppliers,id',
             'supplier_invoice' => 'nullable|string|max:255',
             'is_draft' => 'sometimes|boolean',
+            'submit_for_approval' => 'sometimes|boolean',
             'notes' => 'nullable|string|max:2000',
             'terms_conditions' => 'nullable|string|max:4000',
             'order_date' => 'nullable|date_format:Y-m-d',
@@ -112,5 +125,48 @@ class PurchaseController extends Controller
         });
 
         return response()->json(['message' => 'Draft purchase order deleted successfully.']);
+    }
+
+    public function approve(Request $r, int $id, PurchaseService $service)
+    {
+        $data = $r->validate(['idempotency_key' => 'required|uuid']);
+
+        return response()->json($service->approvePo($r->user(), $id, $data['idempotency_key']));
+    }
+
+    public function cancel(Request $r, int $id, PurchaseService $service)
+    {
+        $data = $r->validate(['reason' => 'nullable|string|max:1000']);
+
+        return response()->json($service->cancel($r->user(), $id, $data['reason'] ?? null));
+    }
+
+    public function shortClose(Request $r, int $id, PurchaseService $service)
+    {
+        $data = $r->validate(['reason' => 'required|string|min:3|max:1000']);
+
+        return response()->json($service->shortClose($r->user(), $id, $data['reason']));
+    }
+
+    public function returns(Request $r, int $id)
+    {
+        Gate::authorize('purchases.view');
+        $purchase = BranchAccess::query(Purchase::query(), $r->user())->findOrFail($id);
+
+        return $purchase->returns()->with(['items.product:id,name,sku', 'creator:id,name', 'approver:id,name'])->get();
+    }
+
+    public function storeReturn(Request $r, int $id, PurchaseService $service)
+    {
+        $data = $r->validate([
+            'idempotency_key' => 'required|uuid',
+            'reason' => 'required|string|min:3|max:2000',
+            'lines' => 'required|array|min:1|max:100',
+            'lines.*.purchase_item_id' => 'sometimes|integer',
+            'lines.*.product_id' => 'required_without:lines.*.purchase_item_id|integer',
+            'lines.*.quantity_returned' => 'required|numeric|gt:0|max:100000|decimal:0,3',
+        ] + \App\Support\TrackingRules::for('lines.*.tracking'));
+
+        return response()->json($service->createReturn($r->user(), $id, $data), 201);
     }
 }
