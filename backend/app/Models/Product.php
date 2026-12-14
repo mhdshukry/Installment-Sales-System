@@ -20,9 +20,9 @@ class Product extends Model
         });
         static::creating(fn(Product $product)=>abort_if($product->serial_tracked && $product->batch_tracked,422,'Use one tracking mode per SKU.'));
     }
-    protected $fillable = ['category_id', 'brand_id', 'sku', 'barcode', 'name', 'model_number', 'description', 'unit', 'cost_price', 'cash_price', 'wholesale_price', 'installment_price', 'reorder_level', 'serial_tracked', 'batch_tracked', 'warranty_period', 'tax_rate_id', 'active'];
+    protected $fillable = ['category_id', 'brand_id', 'sku', 'barcode', 'name', 'model_number', 'description', 'unit', 'cost_price', 'cash_price', 'wholesale_price', 'installment_price', 'reorder_level', 'serial_tracked', 'batch_tracked', 'warranty_period', 'tax_rate_id', 'active', 'pos_eligible'];
 
-    protected $casts = ['cost_price' => 'decimal:2', 'cash_price' => 'decimal:2', 'wholesale_price' => 'decimal:2', 'installment_price' => 'decimal:2', 'reorder_level' => 'decimal:3', 'serial_tracked' => 'boolean', 'batch_tracked' => 'boolean', 'active' => 'boolean'];
+    protected $casts = ['cost_price' => 'decimal:2', 'cash_price' => 'decimal:2', 'wholesale_price' => 'decimal:2', 'installment_price' => 'decimal:2', 'reorder_level' => 'decimal:3', 'serial_tracked' => 'boolean', 'batch_tracked' => 'boolean', 'active' => 'boolean', 'pos_eligible' => 'boolean'];
 
     protected $appends = ['category_name', 'brand_name', 'stock', 'installment_price', 'average_cost'];
 
@@ -101,6 +101,11 @@ class Product extends Model
     public function brand()
     {
         return $this->belongsTo(Brand::class);
+    }
+
+    public function taxRate()
+    {
+        return $this->belongsTo(TaxRate::class, 'tax_rate_id');
     }
 
     public function variants()
