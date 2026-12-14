@@ -10,6 +10,7 @@ use App\Models\Sale;
 use App\Models\User;
 use App\Support\BranchAccess;
 use App\Support\Decimal;
+use App\Support\SystemPolicy;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
@@ -24,6 +25,23 @@ class InstallmentService
         $total = Decimal::scaled($sale->total);
         if ($deposit < 0 || $deposit >= $total) {
             throw ValidationException::withMessages(['payments' => 'Deposit cannot be negative or exceed the total sale amount.']);
+        }
+        $minPolicyDepositPct = SystemPolicy::has('min_down_payment_percent') ? SystemPolicy::float('min_down_payment_percent', 0.0) : 0.0;
+        if ($minPolicyDepositPct > 0 && $total > 0) {
+            $actualDepositPct = ($deposit / $total) * 100;
+            if ($actualDepositPct + 0.0001 < $minPolicyDepositPct) {
+                throw ValidationException::withMessages([
+                    'payments' => sprintf('Down payment must be at least %.2f%% of the financed sale total.', $minPolicyDepositPct),
+                ]);
+            }
+        }
+        if (SystemPolicy::has('max_installment_tenor_months')) {
+            $maxMonths = SystemPolicy::int('max_installment_tenor_months', 24);
+            if ($maxMonths > 0 && SystemPolicy::equivalentMonths((int) $version->installments, (string) $version->frequency) > $maxMonths + 0.0001) {
+                throw ValidationException::withMessages([
+                    'installments' => "Scheme tenor exceeds configured maximum of {$maxMonths} month(s).",
+                ]);
+            }
         }
         $terms = $version->toArray();
         $calculation = app(InstallmentCalculator::class)->calculate($total - $deposit, $terms, $firstDue);
@@ -77,12 +95,26 @@ class InstallmentService
         return app(IdempotencyService::class)->run($actor, 'collections.create', $data['idempotency_key'], ['account_id' => $id] + $data, function () use ($actor, $id, $data) {
             $account = InstallmentAccount::whereKey($id)->lockForUpdate()->firstOrFail();
             BranchAccess::ensure($actor, $account->branch_id);
+            if (! empty($data['trip_id'])) {
+                $trip = \App\Models\Trip::findOrFail((int) $data['trip_id']);
+                BranchAccess::ensure($actor, (int) $trip->branch_id);
+            }
             $amount = Decimal::scaled((string) $data['amount']);
             $balance = Decimal::scaled($this->balance($id));
             if ($amount > $balance || $amount === 0) {
                 throw ValidationException::withMessages(['amount' => 'Payment exceeds outstanding balance or is zero.']);
             }
-            $payment = InstallmentPayment::create(['receipt' => (string) Str::uuid(), 'document_number' => app(DocumentNumberService::class)->next($account->branch_id, 'RCT'), 'installment_account_id' => $id, 'actor_id' => $actor->id, 'amount' => Decimal::format($amount), 'method' => $data['method'], 'external_reference' => $data['external_reference'] ?? null]);
+            $payment = InstallmentPayment::create([
+                'receipt' => (string) Str::uuid(),
+                'document_number' => app(DocumentNumberService::class)->next($account->branch_id, 'RCT'),
+                'installment_account_id' => $id,
+                'trip_id' => $data['trip_id'] ?? null,
+                'actor_id' => $actor->id,
+                'amount' => Decimal::format($amount),
+                'method' => $data['method'],
+                'external_reference' => $data['external_reference'] ?? null,
+                'notes' => isset($data['notes']) ? trim((string) $data['notes']) : null,
+            ]);
             $left = $amount;
             $adjustedLines = DB::table('v_installment_schedule_balances')->where('installment_account_id', $id)->get()->keyBy('schedule_id');
             foreach ($account->schedules()->orderBy('number')->get() as $line) {
@@ -116,8 +148,18 @@ class InstallmentService
             DB::table('receivable_ledger')->insert(['installment_account_id' => $id, 'installment_payment_id' => $payment->id, 'debit' => '0.00', 'credit' => Decimal::format($amount), 'type' => 'collection', 'created_at' => now()]);
             $settled = $amount === $balance;
             $account->update(['status' => $settled ? 'settled' : 'active']);
-            app(SmsOutboxService::class)->enqueue('collection:'.$payment->receipt, $account->branch_id, $account->customer_id, $settled ? 'settlement' : 'collection',
-                ['receipt' => $payment->receipt, 'amount' => $payment->amount, 'balance' => Decimal::format($balance - $amount)]);
+            $custName = (string) (DB::table('customers')->where('id', $account->customer_id)->value('name') ?: 'Valued Customer');
+            $accountRef = $account->document_number ?: ('AGR-' . $account->id);
+            $receiptRef = $payment->document_number ?: $payment->receipt;
+            app(SmsOutboxService::class)->enqueue('collection:'.$payment->receipt, $account->branch_id, $account->customer_id, $settled ? 'settlement' : 'collection', [
+                'name' => $custName,
+                'customer_name' => $custName,
+                'account' => $accountRef,
+                'agreement_no' => $accountRef,
+                'receipt' => $receiptRef,
+                'amount' => $payment->amount,
+                'balance' => Decimal::format($balance - $amount),
+            ]);
             app(AuditService::class)->record($actor->id, $account->branch_id, 'collections.post', 'payment', $payment->id);
 
             return $payment->toArray() + ['outstanding' => Decimal::format($balance - $amount)];
@@ -138,7 +180,18 @@ class InstallmentService
             DB::table('receivable_ledger')->insert(['installment_account_id' => $account->id, 'installment_payment_id' => $paymentId, 'payment_reversal_id' => $reversal, 'debit' => $payment->amount, 'credit' => '0.00', 'type' => 'reversal', 'created_at' => now()]);
             $account->update(['status' => 'active']);
             app(AuditService::class)->record($actor->id, $account->branch_id, 'collections.reverse', 'payment', $paymentId, ['reason' => $data['reason']]);
-            app(SmsOutboxService::class)->enqueue('reversal:'.$reversal, $account->branch_id, $account->customer_id, 'reversal', ['receipt' => $payment->receipt, 'amount' => $payment->amount, 'balance' => $this->balance($account->id)]);
+            $custName = (string) (DB::table('customers')->where('id', $account->customer_id)->value('name') ?: 'Valued Customer');
+            $accountRef = $account->document_number ?: ('AGR-' . $account->id);
+            $receiptRef = $payment->document_number ?: $payment->receipt;
+            app(SmsOutboxService::class)->enqueue('reversal:'.$reversal, $account->branch_id, $account->customer_id, 'reversal', [
+                'name' => $custName,
+                'customer_name' => $custName,
+                'account' => $accountRef,
+                'agreement_no' => $accountRef,
+                'receipt' => $receiptRef,
+                'amount' => $payment->amount,
+                'balance' => $this->balance($account->id),
+            ]);
 
             return ['reversal_id' => $reversal, 'outstanding' => $this->balance($account->id)];
         });
