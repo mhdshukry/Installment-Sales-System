@@ -413,10 +413,10 @@ class LedgerService
         $preEnd = $this->prePeriodEnd($startDate);
         $openingCents = 0;
 
-        if ($accountCode !== '' && $preEnd !== null) {
+        if ($preEnd !== null) {
             $preEntries = $this->collectJournalEntriesForBranches('1970-01-01', $preEnd, $branchScope);
             foreach ($preEntries as $e) {
-                if ((string) $e['account_code'] !== $accountCode) {
+                if ($accountCode !== '' && (string) $e['account_code'] !== $accountCode) {
                     continue;
                 }
                 if ($sourceFilter !== '' && strcasecmp((string) $e['source'], $sourceFilter) !== 0) {
@@ -936,7 +936,7 @@ class LedgerService
             foreach ($txns as $tx) {
                 $date = substr((string) $tx->created_at, 0, 10);
                 $amtCents = $this->toCents($tx->amount);
-                $isInflow = in_array(strtolower((string) $tx->type), ['opening_balance', 'deposit', 'transfer_in', 'collection'], true);
+                $isInflow = in_array(strtolower((string) $tx->type), ['opening_balance', 'deposit', 'transfer_in', 'collection', 'interest_income'], true);
                 $dr = $isInflow ? $amtCents : 0;
                 $cr = $isInflow ? 0 : $amtCents;
 
@@ -1000,6 +1000,7 @@ class LedgerService
             }
             $rawRows[] = [
                 'id' => 'cb-' . $idx . '-' . ($e['journal_id'] ?? $idx),
+                'seq' => $idx,
                 'date' => (string) $e['date'],
                 'reference' => (string) ($e['reference'] ?: $e['journal_id']),
                 'source' => (string) $e['source'],
@@ -1012,7 +1013,7 @@ class LedgerService
         }
 
         $rawRows = $this->filterBySearch($rawRows, $search, ['reference', 'source', 'entity', 'counterparty', 'description']);
-        usort($rawRows, static fn (array $a, array $b): int => [$a['date'], $a['id']] <=> [$b['date'], $b['id']]);
+        usort($rawRows, static fn (array $a, array $b): int => [$a['date'], $a['seq']] <=> [$b['date'], $b['seq']]);
 
         return [
             'entity_label' => $entityLabel,
