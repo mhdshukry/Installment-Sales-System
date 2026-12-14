@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ResourceRequest;
+use App\Models\Branch;
 use App\Models\Company;
 use App\Models\InventoryLocation;
 use App\Models\Product;
@@ -11,6 +12,7 @@ use App\Models\ProductSerial;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\InstallmentAccount;
+use App\Models\Trip;
 use App\Models\User;
 use App\Services\AuditService;
 use App\Support\BranchAccess;
@@ -313,6 +315,117 @@ class ResourceController extends Controller
     public function update(ResourceRequest $r, string $resource, int $id, AuditService $audit)
     {
         return $this->save($r, $resource, $id, $audit);
+    }
+
+    public function transferBranch(Request $r, string $resource, int $id, AuditService $audit)
+    {
+        abort_unless(in_array($resource, ['vehicles', 'warehouses', 'customers', 'guarantors'], true), 404, 'Branch transfer is not supported for this resource.');
+        [$modelClass, $perm] = Resources::definitions()[$resource];
+        Gate::authorize($perm . '.update');
+
+        $data = $r->validate([
+            'target_branch_id' => 'required|integer|exists:branches,id',
+            'reason' => 'required|string|min:3|max:500',
+        ]);
+
+        $targetBranchId = (int) $data['target_branch_id'];
+        $targetBranch = Branch::whereKey($targetBranchId)->where('active', true)->first();
+        abort_unless($targetBranch, 422, 'Destination branch must be active.');
+
+        return DB::transaction(function () use ($r, $resource, $id, $audit, $modelClass, $targetBranchId, $data) {
+            $record = $modelClass::whereKey($id)->lockForUpdate()->firstOrFail();
+            $fromBranchId = (int) $record->branch_id;
+
+            BranchAccess::ensure($r->user(), $fromBranchId);
+            BranchAccess::ensure($r->user(), $targetBranchId);
+            abort_if($fromBranchId === $targetBranchId, 422, 'Select a different destination branch.');
+            abort_unless(
+                BranchAccess::sameCompanyEligible($r->user(), $fromBranchId, $targetBranchId),
+                403,
+                'Cross-company branch transfer is not permitted.'
+            );
+
+            if ($resource === 'vehicles') {
+                abort_if(
+                    Trip::where('active_vehicle_id', $id)->exists(),
+                    409,
+                    'Complete or cancel the active trip before transferring this vehicle to another branch.'
+                );
+                $vehLocIds = InventoryLocation::where('vehicle_id', $id)->pluck('id')->all();
+                if ($vehLocIds !== []) {
+                    $hasStock = DB::table('stock_balances')
+                        ->whereIn('inventory_location_id', $vehLocIds)
+                        ->where(fn ($q) => $q->where('quantity', '>', 0)->orWhere('reserved', '>', 0)->orWhere('quarantined', '>', 0))
+                        ->exists();
+                    abort_if($hasStock, 422, 'Unload or clear all remaining vehicle stock before transferring branches.');
+                    InventoryLocation::whereIn('id', $vehLocIds)->update(['branch_id' => $targetBranchId]);
+                }
+            } elseif ($resource === 'warehouses') {
+                abort_if(
+                    Trip::where('warehouse_id', $id)->whereNotNull('active_vehicle_id')->exists(),
+                    409,
+                    'Close all active delivery trips linked to this warehouse before transferring branches.'
+                );
+                abort_if(
+                    DB::table('purchases')->where('warehouse_id', $id)->whereIn('status', ['pending', 'partial'])->exists(),
+                    409,
+                    'Complete or cancel open purchase orders for this warehouse before transferring branches.'
+                );
+                $whLocIds = InventoryLocation::where('warehouse_id', $id)->pluck('id')->all();
+                if ($whLocIds !== []) {
+                    $pendingReq = DB::table('stock_adjustment_requests')
+                        ->where('branch_id', $fromBranchId)
+                        ->where('status', 'pending')
+                        ->get(['payload']);
+                    foreach ($pendingReq as $reqRow) {
+                        $payload = is_string($reqRow->payload) ? json_decode($reqRow->payload, true) : (array) $reqRow->payload;
+                        $touchedIds = array_filter([
+                            $payload['location_id'] ?? null,
+                            $payload['from_location_id'] ?? null,
+                            $payload['to_location_id'] ?? null,
+                            $payload['source_location_id'] ?? null,
+                            $payload['destination_location_id'] ?? null,
+                        ], fn ($v) => $v !== null);
+                        if (array_intersect(array_map('intval', $touchedIds), $whLocIds) !== []) {
+                            abort(409, 'Approve or reject pending stock transfers/adjustments for this warehouse first.');
+                        }
+                    }
+                    InventoryLocation::whereIn('id', $whLocIds)->update(['branch_id' => $targetBranchId]);
+                }
+            } elseif ($resource === 'customers') {
+                abort_if(
+                    DB::table('installment_accounts')->where('customer_id', $id)->whereIn('status', ['active', 'overdue'])->exists(),
+                    409,
+                    'Settle or close active installment contracts before reassigning customer home branch.'
+                );
+            }
+
+            $record->branch_id = $targetBranchId;
+            $record->save();
+
+            $audit->record(
+                $r->user()->id,
+                $targetBranchId,
+                $resource . '.branch_transfer',
+                $resource,
+                $record->id,
+                [
+                    'from_branch_id' => $fromBranchId,
+                    'to_branch_id' => $targetBranchId,
+                    'reason' => trim($data['reason']),
+                ]
+            );
+
+            $fresh = $record->fresh();
+            if ($fresh && method_exists($fresh, 'branch')) {
+                $fresh->load('branch');
+            }
+
+            return response()->json([
+                'message' => ucfirst($resource) . ' transferred to new branch successfully.',
+                'record' => $fresh,
+            ]);
+        });
     }
 
     public function destroy(Request $r, string $resource, int $id, AuditService $audit)
