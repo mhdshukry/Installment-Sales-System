@@ -11,6 +11,7 @@ use App\Models\Trip;
 use App\Support\BranchAccess;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 
@@ -33,6 +34,7 @@ class DashboardController extends Controller
         $to = $d['to'] ?? Carbon::now()->toDateString();
         $branchId = $d['branch_id'] ?? null;
 
+        $compute = function () use ($r, $d, $from, $to, $branchId): array {
         // 1. Sales query
         $salesQuery = BranchAccess::query(Sale::query(), $r->user())
             ->where('status', 'posted')
@@ -258,16 +260,20 @@ class DashboardController extends Controller
         $schedulesQuery = DB::table('v_installment_schedule_balances as s')
             ->join('installment_accounts as a', 'a.id', '=', 's.installment_account_id')
             ->join('customers as c', 'c.id', '=', 's.customer_id')
+            ->leftJoin('sales as sl', 'sl.id', '=', 'a.sale_id')
+            ->leftJoin('users as seller', 'seller.id', '=', 'sl.created_by')
             ->select(
                 's.schedule_id as id',
                 's.installment_account_id',
+                's.customer_id',
                 's.due_date',
                 's.number',
                 's.outstanding',
                 'a.document_number as account_number',
                 'c.name as customer_name',
                 'c.phone as customer_phone',
-                'c.address'
+                'c.address',
+                'seller.name as seller_name'
             )
             ->where('s.outstanding', '>', 0);
 
@@ -280,12 +286,42 @@ class DashboardController extends Controller
 
         $rawSchedules = $schedulesQuery->orderBy('s.due_date')->limit(6)->get();
 
+        $customerIds = $rawSchedules->pluck('customer_id')->unique()->values()->all();
+        $accountIds = $rawSchedules->pluck('installment_account_id')->unique()->values()->all();
+
+        $routeCollectorsByCustomer = $customerIds !== []
+            ? DB::table('route_stops as rs')
+                ->join('trips as tr', 'tr.route_id', '=', 'rs.route_id')
+                ->join('trip_staff as ts', 'ts.trip_id', '=', 'tr.id')
+                ->join('users as u', 'u.id', '=', 'ts.user_id')
+                ->whereIn('rs.customer_id', $customerIds)
+                ->whereIn('tr.status', ['in_progress', 'ready', 'loading', 'planned'])
+                ->orderByDesc('tr.id')
+                ->pluck('u.name', 'rs.customer_id')
+                ->all()
+            : [];
+
+        $lastCollectorByAccount = $accountIds !== []
+            ? DB::table('installment_payments as ip')
+                ->join('users as u', 'u.id', '=', 'ip.actor_id')
+                ->whereIn('ip.installment_account_id', $accountIds)
+                ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('payment_reversals as pr')->whereColumn('pr.installment_payment_id', 'ip.id'))
+                ->orderByDesc('ip.id')
+                ->pluck('u.name', 'ip.installment_account_id')
+                ->all()
+            : [];
+
         $scheduleItems = [];
         foreach ($rawSchedules as $item) {
             $dueDate = Carbon::parse($item->due_date);
             $status = $dueDate->isToday()
                 ? 'Due today'
                 : ($dueDate->isPast() ? 'Overdue' : 'Upcoming');
+
+            $collectorName = $routeCollectorsByCustomer[$item->customer_id]
+                ?? $lastCollectorByAccount[$item->installment_account_id]
+                ?? $item->seller_name
+                ?? 'Unassigned';
 
             $scheduleItems[] = [
                 'id' => $item->id,
@@ -297,12 +333,12 @@ class DashboardController extends Controller
                 'due_amount' => (float) $item->outstanding,
                 'status' => $status,
                 'account_number' => $item->account_number ?? '',
-                'collector_name' => 'Unassigned',
+                'collector_name' => $collectorName,
             ];
         }
 
         // 7. Active Trips (eager-load vehicle and route to eliminate N+1 queries)
-        $tripsQuery = Trip::with(['staff', 'vehicle:id,registration_number', 'route:id,name'])
+        $tripsQuery = Trip::with(['staff', 'vehicle:id,registration_number', 'route:id,name,planning'])
             ->whereIn('status', ['in_progress', 'loading', 'ready'])
             ->latest('id');
 
@@ -314,6 +350,28 @@ class DashboardController extends Controller
         }
 
         $trips = $tripsQuery->limit(5)->get();
+        $activeTripIds = $trips->pluck('id')->all();
+        $activeRouteIds = $trips->pluck('route_id')->filter()->unique()->values()->all();
+
+        $visitedCountsByTrip = $activeTripIds !== []
+            ? DB::table('trip_stop_visits')
+                ->whereIn('trip_id', $activeTripIds)
+                ->where('visited', true)
+                ->selectRaw('trip_id, COUNT(*) as visited_count')
+                ->groupBy('trip_id')
+                ->pluck('visited_count', 'trip_id')
+                ->all()
+            : [];
+
+        $routeStopCountsByRoute = $activeRouteIds !== []
+            ? DB::table('route_stops')
+                ->whereIn('route_id', $activeRouteIds)
+                ->selectRaw('route_id, COUNT(*) as stop_count')
+                ->groupBy('route_id')
+                ->pluck('stop_count', 'route_id')
+                ->all()
+            : [];
+
         $tripsList = [];
 
         foreach ($trips as $trip) {
@@ -326,6 +384,16 @@ class DashboardController extends Controller
             };
 
             $crewNames = $trip->staff->pluck('name')->all();
+            $plannedStops = is_array($trip->route?->planning['stops'] ?? null)
+                ? count($trip->route->planning['stops'])
+                : 0;
+            $totalStops = $plannedStops > 0
+                ? $plannedStops
+                : (int) ($routeStopCountsByRoute[$trip->route_id] ?? 0);
+            $visitedStops = (int) ($visitedCountsByTrip[$trip->id] ?? 0);
+            $progressPercent = $totalStops > 0
+                ? min(100, (int) round(($visitedStops / $totalStops) * 100))
+                : 0;
 
             $tripsList[] = [
                 'id' => $trip->id,
@@ -333,7 +401,7 @@ class DashboardController extends Controller
                 'route_name' => $trip->route?->name ?? 'Unknown route',
                 'vehicle_reg' => $trip->vehicle?->registration_number ?? 'Unknown vehicle',
                 'crew_names' => $crewNames,
-                'progress_percent' => null,
+                'progress_percent' => $progressPercent,
                 'status' => $statusLabel,
             ];
         }
@@ -477,6 +545,16 @@ class DashboardController extends Controller
                 'elapsed_seconds' => $elapsedSeconds,
             ],
         ];
+        };
+
+        if (app()->environment('testing')) {
+            return $compute();
+        }
+
+        $scopeKey = $r->user()->hasRole('Super Administrator') ? 'all' : 'u'.$r->user()->id;
+        $cacheKey = sprintf('dashboard_v2_%s_b%s_p%s_%s_%s', $scopeKey, $branchId ?? 'all', md5((string) ($d['period'] ?? 'This Week')), $from, $to);
+
+        return Cache::remember($cacheKey, 15, $compute);
     }
 
     private function formatCurrency(float $amount): string
