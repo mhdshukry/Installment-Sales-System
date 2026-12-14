@@ -184,7 +184,20 @@ class SaleService
             $sale->payments()->createMany($data['payments']);
             $account = $installment ? app(InstallmentService::class)->open($sale, $paid, $data['installment_scheme_version_id'], $data['first_due_date'], $data['guarantor_ids'] ?? [], $actor) : null;
             if ($sale->customer_id) {
-                app(SmsOutboxService::class)->enqueue('sale:'.$sale->reference, $sale->branch_id, $sale->customer_id, 'sale', ['reference' => $sale->reference, 'total' => $sale->total, 'deposit' => Decimal::format($paid)]);
+                $custName = (string) (DB::table('customers')->where('id', $sale->customer_id)->value('name') ?: 'Valued Customer');
+                app(SmsOutboxService::class)->enqueue(
+                    'sale:'.$sale->reference,
+                    $sale->branch_id,
+                    $sale->customer_id,
+                    'sale',
+                    [
+                        'name' => $custName,
+                        'customer_name' => $custName,
+                        'reference' => $sale->document_number ?: $sale->reference,
+                        'total' => $sale->total,
+                        'deposit' => Decimal::format($paid),
+                    ]
+                );
             }
             app(AuditService::class)->record($actor->id, $location->branch_id, 'sales.post', 'sale', $sale->id, ['total' => $sale->total]);
 
