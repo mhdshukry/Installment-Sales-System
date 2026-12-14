@@ -32,19 +32,22 @@ class ReturnController extends Controller
             $q->where('sr.branch_id', $bId);
         }
 
-        $records = $q->select(
-            'sr.*',
-            's.document_number as invoice_number',
-            'c.id as customer_id',
-            'c.name as customer_name',
-            'c.phone as customer_phone',
-            'c.identity_number as customer_nic',
-            'c.address as customer_address',
-            'b.name as branch_name',
-            'il.name as location_name',
-            'u_creator.name as created_by_name',
-            'u_approver.name as approved_by_name'
-        )->latest('sr.id')->paginate(50);
+        $records = $q->leftJoin('installment_accounts as ia', 'ia.sale_id', '=', 's.id')
+            ->select(
+                'sr.*',
+                's.document_number as invoice_number',
+                'ia.id as installment_account_id',
+                DB::raw('COALESCE(ia.document_number, ia.reference) as installment_account_no'),
+                'c.id as customer_id',
+                'c.name as customer_name',
+                'c.phone as customer_phone',
+                'c.identity_number as customer_nic',
+                'c.address as customer_address',
+                'b.name as branch_name',
+                'il.name as location_name',
+                'u_creator.name as created_by_name',
+                'u_approver.name as approved_by_name'
+            )->latest('sr.id')->paginate(50);
 
         // Fetch return items for each record
         $returnIds = collect($records->items())->pluck('id')->all();
@@ -52,21 +55,31 @@ class ReturnController extends Controller
             ->join('sale_items as si', 'si.id', '=', 'ri.sale_item_id')
             ->join('products as p', 'p.id', '=', 'si.product_id')
             ->whereIn('ri.sale_return_id', $returnIds)
-            ->select('ri.*', 'p.name as product_name', 'p.sku')
+            ->select('ri.*', 'p.name as product_name', 'p.sku', 'si.unit_price')
             ->get()
             ->groupBy('sale_return_id');
 
         $records->getCollection()->transform(function ($item) use ($itemsByReturn) {
             $itemItems = $itemsByReturn->get($item->id, collect());
             $firstItem = $itemItems->first();
+            $qty = $firstItem ? (float) $firstItem->quantity : 1.0;
+            $refundTotal = (float) $item->refund_total;
+            $unitPrice = $firstItem && isset($firstItem->unit_price)
+                ? (float) $firstItem->unit_price
+                : ($qty > 0 ? round($refundTotal / $qty, 2) : $refundTotal);
             $item->return_number = 'RET-' . date('Y', strtotime($item->created_at)) . '-' . str_pad($item->id, 4, '0', STR_PAD_LEFT);
             $item->product_name = $firstItem ? $firstItem->product_name : 'Returned Goods';
             $item->sku = $firstItem ? $firstItem->sku : '—';
-            $item->quantity = $firstItem ? (float) $firstItem->quantity : 1;
-            $item->original_price = (float) $item->refund_total;
-            $item->refund_amount = (float) $item->refund_total;
+            $item->quantity = $qty;
+            $item->original_price = $unitPrice;
+            $item->refund_amount = $refundTotal;
             $item->net_refund_payable = (float) ($item->net_refund_payable ?? $item->refund_total);
+            $item->restocking_fee = (float) ($item->restocking_fee ?? 0);
+            $item->sale_type = $item->installment_account_id ? 'installment' : 'cash';
             $item->condition = $item->condition ?? 'resellable';
+            $item->condition_grade = $item->condition_grade ?? ($item->condition === 'damaged' ? 'B_Grade_Minor_Damage' : ($item->condition === 'defective' ? 'C_Grade_Defective_RMA' : 'A_Grade_Resellable'));
+            $item->return_reason_category = $item->return_reason_category ?? 'customer_remorse';
+            $item->action_type = $item->action_type ?? ($item->installment_account_id ? 'installment_credit_reversal' : 'full_refund');
             $item->handled_by = $item->handled_by ?? ($item->created_by_name ?? 'Staff');
             $item->date = substr($item->created_at, 0, 10);
             if (isset($item->inspection_checklist) && is_string($item->inspection_checklist)) {
@@ -84,6 +97,7 @@ class ReturnController extends Controller
         Gate::authorize('returns.view');
         $item = DB::table('sale_returns as sr')
             ->join('sales as s', 's.id', '=', 'sr.sale_id')
+            ->leftJoin('installment_accounts as ia', 'ia.sale_id', '=', 's.id')
             ->leftJoin('customers as c', 'c.id', '=', 's.customer_id')
             ->leftJoin('branches as b', 'b.id', '=', 'sr.branch_id')
             ->leftJoin('inventory_locations as il', 'il.id', '=', 'sr.inventory_location_id')
@@ -93,6 +107,8 @@ class ReturnController extends Controller
             ->select(
                 'sr.*',
                 's.document_number as invoice_number',
+                'ia.id as installment_account_id',
+                DB::raw('COALESCE(ia.document_number, ia.reference) as installment_account_no'),
                 'c.id as customer_id',
                 'c.name as customer_name',
                 'c.phone as customer_phone',
@@ -113,18 +129,28 @@ class ReturnController extends Controller
             ->join('sale_items as si', 'si.id', '=', 'ri.sale_item_id')
             ->join('products as p', 'p.id', '=', 'si.product_id')
             ->where('ri.sale_return_id', $id)
-            ->select('ri.*', 'p.name as product_name', 'p.sku')
+            ->select('ri.*', 'p.name as product_name', 'p.sku', 'si.unit_price')
             ->get();
 
         $firstItem = $items->first();
+        $qty = $firstItem ? (float) $firstItem->quantity : 1.0;
+        $refundTotal = (float) $item->refund_total;
+        $unitPrice = $firstItem && isset($firstItem->unit_price)
+            ? (float) $firstItem->unit_price
+            : ($qty > 0 ? round($refundTotal / $qty, 2) : $refundTotal);
         $item->return_number = 'RET-' . date('Y', strtotime($item->created_at)) . '-' . str_pad($item->id, 4, '0', STR_PAD_LEFT);
         $item->product_name = $firstItem ? $firstItem->product_name : 'Returned Goods';
         $item->sku = $firstItem ? $firstItem->sku : '—';
-        $item->quantity = $firstItem ? (float) $firstItem->quantity : 1;
-        $item->original_price = (float) $item->refund_total;
-        $item->refund_amount = (float) $item->refund_total;
+        $item->quantity = $qty;
+        $item->original_price = $unitPrice;
+        $item->refund_amount = $refundTotal;
         $item->net_refund_payable = (float) ($item->net_refund_payable ?? $item->refund_total);
+        $item->restocking_fee = (float) ($item->restocking_fee ?? 0);
+        $item->sale_type = $item->installment_account_id ? 'installment' : 'cash';
         $item->condition = $item->condition ?? 'resellable';
+        $item->condition_grade = $item->condition_grade ?? ($item->condition === 'damaged' ? 'B_Grade_Minor_Damage' : ($item->condition === 'defective' ? 'C_Grade_Defective_RMA' : 'A_Grade_Resellable'));
+        $item->return_reason_category = $item->return_reason_category ?? 'customer_remorse';
+        $item->action_type = $item->action_type ?? ($item->installment_account_id ? 'installment_credit_reversal' : 'full_refund');
         $item->handled_by = $item->handled_by ?? ($item->created_by_name ?? 'Staff');
         if (isset($item->inspection_checklist) && is_string($item->inspection_checklist)) $item->inspection_checklist = json_decode($item->inspection_checklist, true);
         $item->date = substr($item->created_at, 0, 10);
