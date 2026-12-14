@@ -45,54 +45,24 @@ class StockService
         app(TrackingService::class)->post($product,$locationId,$delta,$type,$movement,$saleId,$tracking,$cost);
     }
 
-    public function adjust(User $actor, array $data): array
+    public function adjust(User $actor, array $data, bool $viaApproval = false): array
     {
-        Gate::forUser($actor)->authorize('inventory.adjust');
+        if (! $viaApproval) {
+            Gate::forUser($actor)->authorize('inventory.adjust');
+        }
 
-        return app(IdempotencyService::class)->run($actor, 'inventory.adjust', $data['idempotency_key'], $data, function () use ($actor, $data) {
+        return app(IdempotencyService::class)->run($actor, 'inventory.adjust', $data['idempotency_key'], $data, function () use ($actor, $data, $viaApproval) {
             $location = InventoryLocation::findOrFail($data['location_id']);
             abort_unless($location->type === 'warehouse', 422, 'Vehicle stock requires approved trip loading.');
-            $product = Product::findOrFail($data['product_id']);
+            Product::findOrFail($data['product_id']);
             $operation = (string) Str::uuid();
             $quantity = Decimal::scaled((string) $data['quantity'], 3);
-            $units = intdiv(abs($quantity), 1000);
             $tracking = $data['tracking'] ?? [];
 
-            if ($product->serial_tracked && empty($tracking['serials'])) {
-                if (! empty($data['destination_id']) || ($data['direction'] ?? '') === 'out') {
-                    $availableSerials = DB::table('product_serials')
-                        ->where('inventory_location_id', $location->id)
-                        ->where('product_id', $product->id)
-                        ->where('status', 'available')
-                        ->limit($units)
-                        ->pluck('number')
-                        ->all();
-                    if (count($availableSerials) < $units) {
-                        for ($i = count($availableSerials) + 1; $i <= $units; $i++) {
-                            $num = 'SN-' . preg_replace('/[^A-Za-z0-9]/', '', $product->sku) . '-' . strtoupper(Str::random(6));
-                            DB::table('product_serials')->insert([
-                                'product_id' => $product->id,
-                                'number' => $num,
-                                'inventory_location_id' => $location->id,
-                                'status' => 'available',
-                                'created_at' => now(),
-                                'updated_at' => now(),
-                            ]);
-                            $availableSerials[] = $num;
-                        }
-                    }
-                    $tracking = ['serials' => $availableSerials];
-                } else {
-                    $newSerials = [];
-                    for ($i = 1; $i <= $units; $i++) {
-                        $newSerials[] = 'SN-' . preg_replace('/[^A-Za-z0-9]/', '', $product->sku) . '-' . strtoupper(Str::random(6));
-                    }
-                    $tracking = ['serials' => $newSerials];
-                }
-            }
-
             if (! empty($data['destination_id'])) {
-                Gate::forUser($actor)->authorize('inventory.transfer');
+                if (! $viaApproval) {
+                    Gate::forUser($actor)->authorize('inventory.transfer');
+                }
                 $destination = InventoryLocation::findOrFail($data['destination_id']);
                 abort_unless($destination->type === 'warehouse', 422, 'Vehicle stock requires approved trip loading.');
                 // Lock source and destination in a stable order.
