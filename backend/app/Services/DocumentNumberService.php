@@ -13,7 +13,7 @@ class DocumentNumberService
         if (DB::transactionLevel() === 0) {
             throw new \LogicException('Number allocation requires a transaction.');
         }
-        if (! in_array($kind, ['INV', 'AGR', 'RCT', 'PUR', 'QTN', 'POR', 'SRV', 'WAR', 'CLM', 'TRP', 'CUST', 'GRN'], true)) {
+        if (! in_array($kind, ['INV', 'AGR', 'RCT', 'PUR', 'QTN', 'POR', 'SRV', 'WAR', 'CLM', 'TRP', 'CUST', 'GRN', 'PND'], true)) {
             throw new \InvalidArgumentException('Invalid document kind.');
         }
         Branch::whereKey($branch)->lockForUpdate()->firstOrFail();
