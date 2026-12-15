@@ -9,6 +9,7 @@ use App\Models\Sale;
 use App\Services\SaleService;
 use App\Support\BranchAccess;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 
@@ -17,6 +18,13 @@ class SaleController extends Controller
     public function index(Request $r)
     {
         Gate::authorize('sales.view');
+
+        $r->validate([
+            'date_from' => 'nullable|date_format:Y-m-d',
+            'date_to' => 'nullable|date_format:Y-m-d',
+            'from' => 'nullable|date_format:Y-m-d',
+            'to' => 'nullable|date_format:Y-m-d',
+        ]);
 
         $perPage = max(1, min(100, (int) $r->query('per_page', 25)));
 
@@ -38,7 +46,7 @@ class SaleController extends Controller
         if ($r->filled('branch_id')) {
             $bId = $r->integer('branch_id');
             BranchAccess::ensure($r->user(), $bId);
-            $query->where('branch_id', $bId);
+            $query->where('sales.branch_id', $bId);
         }
         if ($r->filled('trip_id')) {
             $query->where('trip_id', $r->integer('trip_id'));
@@ -62,6 +70,14 @@ class SaleController extends Controller
                     ->orWhere('reference', 'like', $term)
                     ->orWhereHas('customer', fn ($cq) => $cq->where('name', 'like', $term)->orWhere('phone', 'like', $term));
             });
+        }
+        $dateFrom = $r->query('date_from') ?: $r->query('from');
+        $dateTo = $r->query('date_to') ?: $r->query('to');
+        if (is_string($dateFrom) && trim($dateFrom) !== '') {
+            $query->where('sales.created_at', '>=', Carbon::parse(trim($dateFrom))->startOfDay());
+        }
+        if (is_string($dateTo) && trim($dateTo) !== '') {
+            $query->where('sales.created_at', '<=', Carbon::parse(trim($dateTo))->endOfDay());
         }
 
         $summaryBase = clone $query;
@@ -96,6 +112,13 @@ class SaleController extends Controller
     {
         Gate::authorize('sales.view');
 
+        $r->validate([
+            'date_from' => 'nullable|date_format:Y-m-d',
+            'date_to' => 'nullable|date_format:Y-m-d',
+            'from' => 'nullable|date_format:Y-m-d',
+            'to' => 'nullable|date_format:Y-m-d',
+        ]);
+
         return BranchAccess::query(Sale::query(), $r->user())
             ->with(['customer', 'branch', 'items.product', 'payments', 'installmentAccount.schemeVersion.scheme', 'installmentAccount.schedules', 'installmentAccount.guarantors', 'user', 'trip.vehicle', 'trip.route', 'inventoryLocation'])
             ->findOrFail($id);
@@ -109,6 +132,13 @@ class SaleController extends Controller
     public function heldCarts(Request $r)
     {
         Gate::authorize('sales.view');
+
+        $r->validate([
+            'date_from' => 'nullable|date_format:Y-m-d',
+            'date_to' => 'nullable|date_format:Y-m-d',
+            'from' => 'nullable|date_format:Y-m-d',
+            'to' => 'nullable|date_format:Y-m-d',
+        ]);
         $branchId = $this->resolveHeldCartBranchId($r);
         if (! $branchId) {
             return response()->json(['data' => []]);
