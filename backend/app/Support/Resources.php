@@ -110,7 +110,7 @@ class Resources
                 'manager_name' => 'nullable|string|max:255',
             ],
             'warehouses' => $rules + [
-                'warehouse_type' => 'nullable|string|in:central_hub,branch_store',
+                'warehouse_type' => 'nullable|string|in:showroom,warehouse,central_hub,branch_store',
                 'manager' => 'nullable|string|max:255',
                 'phone' => 'nullable|string|max:40',
                 'email' => 'nullable|email|max:255',
