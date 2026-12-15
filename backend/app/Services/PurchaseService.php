@@ -33,6 +33,7 @@ class PurchaseService
             $warehouse = Warehouse::findOrFail($data['warehouse_id']);
             BranchAccess::ensure($actor, $warehouse->branch_id);
             abort_if($existing && $existing->branch_id !== $warehouse->branch_id, 422, 'Purchase branch cannot be changed.');
+            abort_if($warehouse->isReserveWarehouse(), 422, 'Purchases must be received into a Showroom first, not directly into a Warehouse. Transfer stock to Warehouse after approval.');
             $supplier = Supplier::findOrFail($data['supplier_id']);
             abort_unless($warehouse->active && $supplier->active && $warehouse->branch_id === $supplier->branch_id, 422, 'Warehouse and supplier must be active in the same branch.');
             $lines = [];
@@ -118,7 +119,9 @@ class PurchaseService
             abort_unless(in_array($purchase->status, ['pending', 'partial'], true), 409, 'Purchase is already completely received.');
             abort_if($purchase->approval_status === 'pending_approval', 409, 'Purchase order must be approved before receiving goods.');
             abort_if($purchase->is_draft, 409, 'Issue the draft purchase order before receiving goods.');
-            abort_unless(Warehouse::findOrFail($purchase->warehouse_id)->active, 422, 'Warehouse is inactive.');
+            $targetWarehouse = Warehouse::findOrFail($purchase->warehouse_id);
+            abort_unless($targetWarehouse->active, 422, 'Warehouse is inactive.');
+            abort_if($targetWarehouse->isReserveWarehouse(), 422, 'Goods Receipt (GRN) must be received into a Showroom, not directly into a Warehouse.');
             abort_if($purchase->created_by === $actor->id && ! ($actor->hasRole('Super Administrator') && ! app()->runningUnitTests()), 403, 'A different authorized staff member must receive the purchase.');
 
             $location = InventoryLocation::where('warehouse_id', $purchase->warehouse_id)
@@ -403,7 +406,9 @@ class PurchaseService
             $purchase = Purchase::whereKey($id)->lockForUpdate()->firstOrFail();
             BranchAccess::ensure($actor, $purchase->branch_id);
             abort_unless(in_array($purchase->status, ['partial', 'received', 'short_closed'], true), 409, 'Purchase returns require received goods.');
-            abort_unless(Warehouse::findOrFail($purchase->warehouse_id)->active, 422, 'Warehouse is inactive.');
+            $targetWarehouse = Warehouse::findOrFail($purchase->warehouse_id);
+            abort_unless($targetWarehouse->active, 422, 'Warehouse is inactive.');
+            abort_if($targetWarehouse->isReserveWarehouse(), 422, 'Goods Receipt (GRN) must be received into a Showroom, not directly into a Warehouse.');
 
             $location = InventoryLocation::where('warehouse_id', $purchase->warehouse_id)
                 ->where('type', 'warehouse')
