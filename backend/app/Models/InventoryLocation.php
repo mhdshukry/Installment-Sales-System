@@ -27,4 +27,13 @@ class InventoryLocation extends Model
     {
         return $this->hasMany(StockBalance::class);
     }
+
+    public function facilityRole(): string
+    {
+        if ($this->type === 'vehicle') {
+            return 'vehicle';
+        }
+
+        return $this->warehouse ? $this->warehouse->facilityRole() : 'showroom';
+    }
 }
