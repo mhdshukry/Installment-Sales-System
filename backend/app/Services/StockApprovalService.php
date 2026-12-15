@@ -20,14 +20,17 @@ class StockApprovalService
         Gate::forUser($actor)->authorize('inventory.adjust');
 
         return app(IdempotencyService::class)->run($actor, 'inventory.propose', $data['idempotency_key'], $data, function () use ($actor, $data) {
-            $location = InventoryLocation::findOrFail($data['location_id']);
+            $location = InventoryLocation::with('warehouse')->findOrFail($data['location_id']);
             BranchAccess::ensure($actor, $location->branch_id);
             abort_unless($location->type === 'warehouse', 422, 'Adjustments require a warehouse.');
             if (! empty($data['destination_id'])) {
                 Gate::forUser($actor)->authorize('inventory.transfer');
-                $destination = InventoryLocation::findOrFail($data['destination_id']);
+                $destination = InventoryLocation::with('warehouse')->findOrFail($data['destination_id']);
                 BranchAccess::ensure($actor, $destination->branch_id);
                 abort_unless($destination->type === 'warehouse', 422, 'Transfers require warehouses.');
+                $data['source_role'] = $location->facilityRole();
+                $data['destination_role'] = $destination->facilityRole();
+                $data['transfer_batch_key'] = $data['idempotency_key'];
             }
             $this->reserveAndValidatePayload($data);
             $reference = (string) Str::uuid();
@@ -41,17 +44,19 @@ class StockApprovalService
 
     public function proposeTransferBatch(User $actor, array $data): array
     {
-        Gate::forUser($actor)->authorize('inventory.adjust');
         Gate::forUser($actor)->authorize('inventory.transfer');
 
         return app(IdempotencyService::class)->run($actor, 'inventory.transfer.batch', $data['idempotency_key'], $data, function () use ($actor, $data) {
-            $location = InventoryLocation::findOrFail($data['location_id']);
+            $location = InventoryLocation::with('warehouse')->findOrFail($data['location_id']);
             BranchAccess::ensure($actor, $location->branch_id);
-            abort_unless($location->type === 'warehouse', 422, 'Transfers require warehouses.');
+            abort_unless($location->type === 'warehouse', 422, 'Transfers require fixed showroom/warehouse facilities.');
 
-            $destination = InventoryLocation::findOrFail($data['destination_id']);
+            $destination = InventoryLocation::with('warehouse')->findOrFail($data['destination_id']);
             BranchAccess::ensure($actor, $destination->branch_id);
-            abort_unless($destination->type === 'warehouse', 422, 'Transfers require warehouses.');
+            abort_unless($destination->type === 'warehouse', 422, 'Transfers require fixed showroom/warehouse facilities.');
+
+            $sourceRole = $location->facilityRole();
+            $destinationRole = $destination->facilityRole();
 
             $items = $data['items'];
             $productIds = array_map(fn ($item) => (int) $item['product_id'], $items);
@@ -90,6 +95,9 @@ class StockApprovalService
                 $subPayload = [
                     'location_id' => (int) $data['location_id'],
                     'destination_id' => (int) $data['destination_id'],
+                    'source_role' => $sourceRole,
+                    'destination_role' => $destinationRole,
+                    'transfer_batch_key' => $data['idempotency_key'],
                     'product_id' => (int) $item['product_id'],
                     'quantity' => $item['quantity'],
                     'direction' => 'out',
@@ -176,9 +184,13 @@ class StockApprovalService
 
             $payload = json_decode($request->payload, true, flags: JSON_THROW_ON_ERROR);
             $this->releaseReservation($payload);
+            if ($reason !== null && trim($reason) !== '') {
+                $payload['rejection_reason'] = trim($reason);
+            }
 
             DB::table('stock_adjustment_requests')->where('id', $id)->update([
                 'approved_by' => $actor->id,
+                'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
                 'status' => 'rejected',
                 'updated_at' => now(),
             ]);
@@ -186,6 +198,34 @@ class StockApprovalService
             app(AuditService::class)->record($actor->id, $request->branch_id, 'inventory.reject', 'stock_adjustment', $id, ['reason' => $reason]);
 
             return ['request_id' => $id, 'status' => 'rejected'];
+        });
+    }
+
+    public function approveBatch(User $actor, array $ids, string $key): array
+    {
+        Gate::forUser($actor)->authorize('inventory.approve');
+
+        return app(IdempotencyService::class)->run($actor, 'inventory.transfer.batch_approve', $key, ['ids' => $ids], function () use ($actor, $ids, $key) {
+            $results = [];
+            foreach (array_values(array_unique(array_map('intval', $ids))) as $idx => $id) {
+                $results[] = $this->approve($actor, $id, $this->deriveSubUuid($key, $idx));
+            }
+
+            return ['count' => count($results), 'approved' => $results];
+        });
+    }
+
+    public function rejectBatch(User $actor, array $ids, ?string $reason = null): array
+    {
+        Gate::forUser($actor)->authorize('inventory.approve');
+
+        return DB::transaction(function () use ($actor, $ids, $reason) {
+            $results = [];
+            foreach (array_values(array_unique(array_map('intval', $ids))) as $id) {
+                $results[] = $this->reject($actor, $id, $reason);
+            }
+
+            return ['count' => count($results), 'rejected' => $results];
         });
     }
 
