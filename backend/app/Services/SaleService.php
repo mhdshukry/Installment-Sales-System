@@ -35,7 +35,9 @@ class SaleService
                 abort_unless($trip->vehicle_id === $location->vehicle_id && $trip->status === 'in_progress', 422, 'Trip is not authorized for this sale.');
             } else {
                 abort_if(! empty($data['trip_id']), 422, 'Warehouse sales cannot use a trip.');
-                abort_unless(Warehouse::findOrFail($location->warehouse_id)->active, 422, 'Warehouse is inactive.');
+                $warehouse = Warehouse::findOrFail($location->warehouse_id);
+                abort_unless($warehouse->active, 422, 'Showroom or warehouse facility is inactive.');
+                abort_if($warehouse->isReserveWarehouse(), 422, 'Direct POS and installment sales must deduct from a Showroom, not a reserve Warehouse.');
             }
             if (! empty($data['customer_id'])) {
                 $customer = Customer::findOrFail($data['customer_id']);
@@ -153,30 +155,7 @@ class SaleService
                 $prod = Product::find($line['product_id']);
                 $tracking = $line['tracking'] ?? [];
                 if ($prod && $prod->serial_tracked && empty($tracking['serials'])) {
-                    $units = (int) $line['quantity'];
-                    $availableSerials = DB::table('product_serials')
-                        ->where('inventory_location_id', $location->id)
-                        ->where('product_id', $line['product_id'])
-                        ->where('status', 'available')
-                        ->limit($units)
-                        ->pluck('number')
-                        ->all();
-                    if (count($availableSerials) < $units) {
-                        for ($i = count($availableSerials) + 1; $i <= $units; $i++) {
-                            $num = 'SN-' . preg_replace('/[^A-Za-z0-9]/', '', $prod->sku) . '-' . strtoupper(Str::random(6));
-                            DB::table('product_serials')->insert([
-                                'product_id' => $line['product_id'],
-                                'number' => $num,
-                                'inventory_location_id' => $location->id,
-                                'status' => 'available',
-                                'created_at' => now(),
-                                'updated_at' => now(),
-                            ]);
-                            $availableSerials[] = $num;
-                        }
-                    }
-                    $tracking['serials'] = $availableSerials;
-                    $line['tracking'] = $tracking;
+                    abort(422, 'Select actual serial numbers for this sale.');
                 }
                 $sale->items()->create($line);
                 app(StockService::class)->move($actor, $location->id, $line['product_id'], -Decimal::scaled($line['quantity'], 3), 'sale', 'Sale '.$sale->reference, $sale->reference, $sale->id,null,$tracking);
