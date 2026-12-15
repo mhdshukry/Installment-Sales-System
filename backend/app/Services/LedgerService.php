@@ -1175,6 +1175,7 @@ class LedgerService
                 'source' => $r['source'],
                 'entity' => $r['entity'],
                 'sku' => $r['sku'],
+                'facility_role' => $r['facility_role'],
                 'counterparty' => $r['counterparty'],
                 'description' => $r['description'],
                 'qty_in' => $r['qty_in'],
