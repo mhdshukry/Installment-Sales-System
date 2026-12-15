@@ -470,7 +470,7 @@ class InstallmentController extends Controller
         $account->product_brand = $primaryProduct?->brand?->name ?? 'Manufacturer Certified';
         $account->product_sku = $primaryProduct?->sku ?? "SKU-{$account->id}";
         $account->product_barcode = $primaryProduct?->barcode ?? '';
-        $account->product_serial = $extractedSerial ?: ($primaryProduct?->serial_tracked ? "SN-{$account->id}-AUTO" : null);
+        $account->product_serial = $extractedSerial ?: null;
         $account->product_cash_price = (float) ($primaryProduct?->cash_price ?? ($account->principal > 0 ? $account->principal : $account->total_price));
 
         // Warranty Details
@@ -909,6 +909,10 @@ class InstallmentController extends Controller
                 ->where('installment_account_id', $acc->id)
                 ->where('outstanding', '<=', 0.009)
                 ->count();
+            $unpaid = DB::table('v_installment_schedule_balances')->where('installment_account_id', $acc->id)
+                ->where('outstanding', '>', 0.009)->orderBy('due_date')->get();
+            $overdue = $unpaid->filter(fn ($schedule) => (string) $schedule->due_date < now()->toDateString());
+            $oldest = $overdue->first();
 
             $productName = $acc->sale?->items?->first()?->product?->name ?? 'Consumer Goods Package';
             $schemeName = $acc->schemeVersion?->scheme?->name ?? 'Standard Credit Plan';
@@ -928,6 +932,9 @@ class InstallmentController extends Controller
                 'total_installments' => $totalTerms,
                 'installments_paid' => $paidSchedulesCount,
                 'outstanding_balance' => max(0, $ledgerOutstanding),
+                'arrears_amount' => (float) $overdue->sum('outstanding'),
+                'days_overdue' => $oldest ? (int) \Carbon\Carbon::parse($oldest->due_date)->startOfDay()->diffInDays(now()->startOfDay()) : 0,
+                'due_date' => $unpaid->first()?->due_date,
             ];
         });
 
