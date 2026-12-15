@@ -1377,13 +1377,23 @@ class ReportController extends Controller
     private function query(Request $r, string $type)
     {
         Gate::authorize('reports.view');
-        $data = $r->validate(['branch_id' => 'nullable|integer|exists:branches,id', 'from' => 'nullable|date_format:Y-m-d', 'to' => 'nullable|date_format:Y-m-d|after_or_equal:from', 'per_page' => 'sometimes|integer|min:1|max:500']);
+        $data = $r->validate([
+            'branch_id' => 'nullable|integer|exists:branches,id',
+            'from' => 'nullable|date_format:Y-m-d',
+            'to' => 'nullable|date_format:Y-m-d|after_or_equal:from',
+            'facility_role' => 'nullable|string|in:showroom,warehouse,vehicle',
+            'inventory_location_id' => 'nullable|integer|exists:inventory_locations,id',
+            'per_page' => 'sometimes|integer|min:1|max:500',
+        ]);
 
         if ($type === 'stock') {
             $from = $data['from'] ?? now()->startOfMonth()->toDateString();
             $to = $data['to'] ?? now()->toDateString();
+            $roleExpr = "CASE WHEN l.type = 'vehicle' THEN 'vehicle' WHEN w.warehouse_type IN ('warehouse', 'central_hub') THEN 'warehouse' WHEN w.warehouse_type IN ('showroom', 'branch_store') OR LOWER(l.name) LIKE '%showroom%' THEN 'showroom' WHEN EXISTS (SELECT 1 FROM warehouses w2 WHERE w2.branch_id = l.branch_id AND w2.warehouse_type IN ('showroom', 'branch_store')) THEN 'warehouse' ELSE 'showroom' END";
+
             $query = DB::table('stock_movements as m')
                 ->join('inventory_locations as l', 'l.id', '=', 'm.inventory_location_id')
+                ->leftJoin('warehouses as w', 'w.id', '=', 'l.warehouse_id')
                 ->join('products as p', 'p.id', '=', 'm.product_id')
                 ->select(
                     'l.branch_id',
@@ -1391,7 +1401,11 @@ class ReportController extends Controller
                     'm.product_id',
                     'p.sku',
                     'p.name as product_name',
+                    'p.cost_price as unit_cost',
                     'l.name as location_name',
+                    'l.type as location_type',
+                    'w.warehouse_type',
+                    DB::raw("{$roleExpr} as facility_role"),
                     DB::raw("COALESCE(SUM(CASE WHEN DATE(m.created_at) < ? THEN m.quantity ELSE 0 END), 0) as opening_quantity"),
                     DB::raw("COALESCE(SUM(CASE WHEN DATE(m.created_at) BETWEEN ? AND ? AND m.quantity > 0 THEN m.quantity ELSE 0 END), 0) as stock_in"),
                     DB::raw("COALESCE(SUM(CASE WHEN DATE(m.created_at) BETWEEN ? AND ? AND m.quantity < 0 THEN ABS(m.quantity) ELSE 0 END), 0) as stock_out"),
@@ -1406,12 +1420,18 @@ class ReportController extends Controller
                 BranchAccess::ensure($r->user(), $data['branch_id']);
                 $query->where('l.branch_id', $data['branch_id']);
             }
+            if (! empty($data['inventory_location_id'])) {
+                $query->where('m.inventory_location_id', (int) $data['inventory_location_id']);
+            }
+            if (! empty($data['facility_role'])) {
+                $query->whereRaw("{$roleExpr} = ?", [$data['facility_role']]);
+            }
 
             // Bind parameters for the raw expressions (6 bindings: from, from, to, from, to, to)
             $query->addBinding([$from, $from, $to, $from, $to, $to], 'select');
 
             return $query
-                ->groupBy('l.branch_id', 'm.inventory_location_id', 'm.product_id', 'p.sku', 'p.name', 'l.name')
+                ->groupBy('l.branch_id', 'm.inventory_location_id', 'm.product_id', 'p.sku', 'p.name', 'p.cost_price', 'l.name', 'l.type', 'w.warehouse_type')
                 ->orderBy('l.branch_id')
                 ->orderBy('l.name')
                 ->orderBy('p.name');
@@ -1556,10 +1576,13 @@ class ReportController extends Controller
         }
 
         if ($type === 'reconciliation') {
+            $roleExpr = "CASE WHEN l.type = 'vehicle' THEN 'vehicle' WHEN w.warehouse_type IN ('warehouse', 'central_hub') THEN 'warehouse' WHEN w.warehouse_type IN ('showroom', 'branch_store') OR LOWER(l.name) LIKE '%showroom%' THEN 'showroom' WHEN EXISTS (SELECT 1 FROM warehouses w2 WHERE w2.branch_id = l.branch_id AND w2.warehouse_type IN ('showroom', 'branch_store')) THEN 'warehouse' ELSE 'showroom' END";
+
             $query = DB::table('v_stock_ledger_reconciliation as r')
                 ->leftJoin('products as p', 'p.id', '=', 'r.product_id')
                 ->leftJoin('branches as b', 'b.id', '=', 'r.branch_id')
                 ->leftJoin('inventory_locations as l', 'l.id', '=', 'r.inventory_location_id')
+                ->leftJoin('warehouses as w', 'w.id', '=', 'l.warehouse_id')
                 ->leftJoin('stock_balances as sb', function ($j) {
                     $j->on('sb.inventory_location_id', '=', 'r.inventory_location_id')
                         ->on('sb.product_id', '=', 'r.product_id');
@@ -1578,6 +1601,8 @@ class ReportController extends Controller
                     'b.name as branch_name',
                     'l.name as location_name',
                     'l.type as location_type',
+                    'w.warehouse_type',
+                    DB::raw("{$roleExpr} as facility_role"),
                     DB::raw('COALESCE(sb.average_cost, p.cost_price, 0) as unit_cost'),
                 ]);
 
