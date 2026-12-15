@@ -211,14 +211,27 @@ class InventoryController extends Controller
             $locQuery->where('branch_id', $bId);
         }
 
-        return $locQuery
+        $paginated = $locQuery
             ->select('inventory_locations.*')
             ->selectSub(DB::table('stock_balances')->selectRaw($valuationExpr)->whereColumn('inventory_location_id', 'inventory_locations.id'), 'valuation_lkr')
-            ->with(['branch:id,name,code,address,phone', 'warehouse:id,name,code,warehouse_type,address,manager,phone,email,bin_capacity,operating_hours,security_type,active', 'vehicle:id,registration_number,make,model'])
+            ->with(['branch:id,name,code,address,phone', 'warehouse:id,branch_id,name,code,warehouse_type,address,manager,phone,email,bin_capacity,operating_hours,security_type,active', 'vehicle:id,registration_number,make,model'])
             ->withCount('balances')
             ->withSum('balances as total_units', 'quantity')
             ->orderBy('id')
             ->paginate($perPage);
+
+        $facilityFilter = trim((string) $r->query('facility_role', ''));
+        $paginated->getCollection()->transform(function (InventoryLocation $loc) {
+            $loc->setAttribute('facility_role', $loc->facilityRole());
+            return $loc;
+        });
+        if ($facilityFilter !== '') {
+            $paginated->setCollection(
+                $paginated->getCollection()->filter(fn (InventoryLocation $loc) => $loc->getAttribute('facility_role') === $facilityFilter)->values()
+            );
+        }
+
+        return $paginated;
     }
 
     public function balances(Request $r, int $location)
@@ -325,6 +338,132 @@ class InventoryController extends Controller
         $data = $r->validate(['reason' => 'nullable|string|max:500']);
 
         return response()->json($service->reject($r->user(), $id, $data['reason'] ?? null));
+    }
+
+    public function transfers(Request $r)
+    {
+        Gate::authorize('inventory.view');
+
+        $query = DB::table('stock_adjustment_requests as r')
+            ->leftJoin('branches as b', 'b.id', '=', 'r.branch_id')
+            ->leftJoin('users as u1', 'u1.id', '=', 'r.created_by')
+            ->leftJoin('users as u2', 'u2.id', '=', 'r.approved_by')
+            ->whereRaw("JSON_EXTRACT(r.payload, '$.destination_id') IS NOT NULL AND JSON_UNQUOTE(JSON_EXTRACT(r.payload, '$.destination_id')) != 'null'")
+            ->select('r.*', 'b.name as branch_name', 'u1.name as requester_name', 'u2.name as approver_name');
+
+        if (! $r->user()->hasRole('Super Administrator')) {
+            $query->whereIn('r.branch_id', $r->user()->branches()->select('branches.id'));
+        }
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            BranchAccess::ensure($r->user(), $bId);
+            $query->where('r.branch_id', $bId);
+        }
+        if ($r->filled('status') && in_array($r->query('status'), ['pending', 'approved', 'rejected'], true)) {
+            $query->where('r.status', (string) $r->query('status'));
+        }
+        if ($r->filled('date_from')) {
+            $query->whereDate('r.created_at', '>=', (string) $r->query('date_from'));
+        }
+        if ($r->filled('date_to')) {
+            $query->whereDate('r.created_at', '<=', (string) $r->query('date_to'));
+        }
+
+        $rows = $query->orderByDesc('r.id')->limit(500)->get();
+
+        $locationIds = [];
+        $productIds = [];
+        foreach ($rows as $row) {
+            $payload = json_decode($row->payload, true) ?: [];
+            if (! empty($payload['location_id'])) $locationIds[] = (int) $payload['location_id'];
+            if (! empty($payload['destination_id'])) $locationIds[] = (int) $payload['destination_id'];
+            if (! empty($payload['product_id'])) $productIds[] = (int) $payload['product_id'];
+        }
+
+        $locations = InventoryLocation::with(['warehouse', 'branch:id,name'])
+            ->whereIn('id', array_unique($locationIds))
+            ->get()
+            ->keyBy('id');
+        $products = \App\Models\Product::whereIn('id', array_unique($productIds))->get()->keyBy('id');
+
+        $enriched = $rows->map(function ($row) use ($locations, $products) {
+            $payload = json_decode($row->payload, true) ?: [];
+            $srcId = (int) ($payload['location_id'] ?? 0);
+            $dstId = (int) ($payload['destination_id'] ?? 0);
+            $prodId = (int) ($payload['product_id'] ?? 0);
+
+            $srcLoc = $locations->get($srcId);
+            $dstLoc = $locations->get($dstId);
+            $prod = $products->get($prodId);
+            $qty = (float) ($payload['quantity'] ?? 0);
+            $unitCost = (float) ($prod?->cost_price ?? 0);
+
+            $row->location_id = $srcId ?: null;
+            $row->destination_id = $dstId ?: null;
+            $row->product_id = $prodId ?: null;
+            $row->quantity = $qty;
+            $row->reason = $payload['reason'] ?? '';
+            $row->rejection_reason = $payload['rejection_reason'] ?? null;
+            $row->tracking = $payload['tracking'] ?? null;
+            $row->transfer_batch_key = $payload['transfer_batch_key'] ?? $row->reference;
+            $row->warehouse_name = $srcLoc?->name ?? 'Showroom';
+            $row->destination_name = $dstLoc?->name ?? 'Warehouse';
+            $row->source_branch_name = $srcLoc?->branch?->name ?? $row->branch_name;
+            $row->destination_branch_name = $dstLoc?->branch?->name ?? $row->branch_name;
+            $row->source_role = $payload['source_role'] ?? ($srcLoc?->facilityRole() ?? 'showroom');
+            $row->destination_role = $payload['destination_role'] ?? ($dstLoc?->facilityRole() ?? 'warehouse');
+            $row->product_name = $prod?->name ?? 'Product';
+            $row->product_sku = $prod?->sku ?? '';
+            $row->unit_cost = $unitCost;
+            $row->line_value = round($qty * $unitCost, 2);
+
+            return $row;
+        });
+
+        if ($r->filled('source_role')) {
+            $sr = (string) $r->query('source_role');
+            $enriched = $enriched->filter(fn ($item) => $item->source_role === $sr);
+        }
+        if ($r->filled('destination_role')) {
+            $dr = (string) $r->query('destination_role');
+            $enriched = $enriched->filter(fn ($item) => $item->destination_role === $dr);
+        }
+
+        $enriched = $enriched->values();
+
+        return response()->json([
+            'data' => $enriched,
+            'summary' => [
+                'total_count' => $enriched->count(),
+                'pending_count' => $enriched->where('status', 'pending')->count(),
+                'approved_count' => $enriched->where('status', 'approved')->count(),
+                'rejected_count' => $enriched->where('status', 'rejected')->count(),
+                'pending_units' => round((float) $enriched->where('status', 'pending')->sum('quantity'), 3),
+                'pending_value' => round((float) $enriched->where('status', 'pending')->sum('line_value'), 2),
+            ],
+        ]);
+    }
+
+    public function approveTransferBatch(Request $r, StockApprovalService $service)
+    {
+        $data = $r->validate([
+            'ids' => 'required|array|min:1|max:50',
+            'ids.*' => 'integer|exists:stock_adjustment_requests,id',
+            'idempotency_key' => 'required|uuid',
+        ]);
+
+        return response()->json($service->approveBatch($r->user(), $data['ids'], $data['idempotency_key']));
+    }
+
+    public function rejectTransferBatch(Request $r, StockApprovalService $service)
+    {
+        $data = $r->validate([
+            'ids' => 'required|array|min:1|max:50',
+            'ids.*' => 'integer|exists:stock_adjustment_requests,id',
+            'reason' => 'nullable|string|max:500',
+        ]);
+
+        return response()->json($service->rejectBatch($r->user(), $data['ids'], $data['reason'] ?? null));
     }
 
     public function requests(Request $r)
