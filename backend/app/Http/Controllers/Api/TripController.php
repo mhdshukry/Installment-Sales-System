@@ -194,10 +194,16 @@ class TripController extends Controller
     public function inventory(Request $r, int $id, TripService $service)
     {
         Gate::authorize('trips.view');
-        $trip = Trip::with(['manifest.product:id,sku,barcode,name,cash_price,serial_tracked'])->findOrFail($id);
+        $trip = Trip::with([
+            'manifest.product:id,sku,barcode,name,cash_price,serial_tracked',
+            'warehouse:id,name,code,warehouse_type',
+            'vehicle:id,registration_number,make,model',
+            'route:id,name',
+        ])->findOrFail($id);
         $service->access($r->user(), $trip);
         $items = [];
         $unloadingItems = [];
+        $latestReconciliation = null;
 
         $location = InventoryLocation::where('vehicle_id', $trip->vehicle_id)->first();
 
@@ -304,13 +310,31 @@ class TripController extends Controller
             }
         }
 
+        $discrepanciesTotal = (int) DB::table('trip_discrepancies')->where('trip_id', $trip->id)->count();
+        $discrepanciesPending = (int) DB::table('trip_discrepancies')
+            ->where('trip_id', $trip->id)
+            ->where('status', '<>', 'approved')
+            ->count();
+        $pendingCashHandovers = (int) DB::table('cash_transfers')
+            ->where('trip_id', $trip->id)
+            ->where('status', 'pending_approval')
+            ->count();
+
         return [
             'trip_id' => $trip->id,
             'status' => $trip->status,
+            'warehouse_name' => $trip->warehouse?->name,
+            'vehicle_registration' => $trip->vehicle?->registration_number,
+            'route_name' => $trip->route?->name,
             'opening_mileage' => $trip->opening_mileage,
             'closing_mileage' => $trip->closing_mileage,
             'gate_pass' => $trip->gate_pass,
             'unloading_meta' => $trip->unloading_meta,
+            'has_unload_submission' => $latestReconciliation !== null,
+            'unload_status' => $latestReconciliation?->status,
+            'discrepancies_total' => $discrepanciesTotal,
+            'discrepancies_pending' => $discrepanciesPending,
+            'pending_cash_handovers' => $pendingCashHandovers,
             'sellable_items' => $items,
             'unloading_items' => $unloadingItems,
         ];
