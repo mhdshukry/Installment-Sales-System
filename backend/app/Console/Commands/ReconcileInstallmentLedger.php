@@ -104,7 +104,7 @@ class ReconcileInstallmentLedger extends Command
                             if (!$dryRun) {
                                 DB::table('receivable_ledger')->insert([
                                     'installment_account_id' => $account->id,
-                                    'type' => 'demo_rounding',
+                                    'type' => 'rounding_adjustment',
                                     'debit' => (float) $diff > 0 ? $diff : '0.00',
                                     'credit' => (float) $diff < 0 ? bcsub('0', $diff, 2) : '0.00',
                                     'created_at' => now(),
