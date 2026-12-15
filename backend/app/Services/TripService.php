@@ -112,30 +112,7 @@ class TripService
                         $cost = StockBalance::where('inventory_location_id', $source->id)->where('product_id', $line->product_id)->value('average_cost') ?? '0';
                         $tracking = $line->tracking ?? [];
                         if ($line->product && $line->product->serial_tracked && empty($tracking['serials'])) {
-                            $units = (int) $line->quantity;
-                            $availableSerials = DB::table('product_serials')
-                                ->where('inventory_location_id', $source->id)
-                                ->where('product_id', $line->product_id)
-                                ->where('status', 'available')
-                                ->limit($units)
-                                ->pluck('number')
-                                ->all();
-                            if (count($availableSerials) < $units) {
-                                for ($i = count($availableSerials) + 1; $i <= $units; $i++) {
-                                    $num = 'SN-' . preg_replace('/[^A-Za-z0-9]/', '', $line->product->sku) . '-' . strtoupper(Str::random(6));
-                                    DB::table('product_serials')->insert([
-                                        'product_id' => $line->product_id,
-                                        'number' => $num,
-                                        'inventory_location_id' => $source->id,
-                                        'status' => 'available',
-                                        'created_at' => now(),
-                                        'updated_at' => now(),
-                                    ]);
-                                    $availableSerials[] = $num;
-                                }
-                            }
-                            $tracking['serials'] = $availableSerials;
-                            $line->update(['tracking' => $tracking]);
+                            abort(422, 'Select the actual serial numbers for the trip manifest.');
                         }
                         app(StockService::class)->move($actor, $source->id, $line->product_id, -$qty, 'vehicle_load', 'Approved trip '.$trip->reference, $operation,null,null,$tracking);
                         app(StockService::class)->move($actor, $vehicleLocation->id, $line->product_id, $qty, 'vehicle_load', 'Approved trip '.$trip->reference, $operation, null, (string) $cost,$tracking);
@@ -206,6 +183,7 @@ class TripService
                     if ($collectedFieldCash > 0.0) {
                         $approvedHandoverTotal = (float) DB::table('cash_transfers')
                             ->where('trip_id', $id)
+                            ->whereIn('type', ['rep_trip_cashier_handover', 'rep_trip_bank_deposit'])
                             ->where('status', 'approved')
                             ->sum('amount');
                         abort_if(
