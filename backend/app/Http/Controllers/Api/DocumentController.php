@@ -16,9 +16,26 @@ use Illuminate\Support\Str;
 
 class DocumentController extends Controller
 {
+    private function authorizeDocumentAccess(Request $r, string $docPermission, array $customerFallbackPermissions): void
+    {
+        $user = $r->user();
+        if (! $user) {
+            abort(403, 'This action is unauthorized.');
+        }
+        if ($user->can($docPermission)) {
+            return;
+        }
+        foreach ($customerFallbackPermissions as $fallback) {
+            if ($user->can($fallback)) {
+                return;
+            }
+        }
+        abort(403, 'This action is unauthorized.');
+    }
+
     public function index(Request $r, int $customer)
     {
-        Gate::authorize('documents.view');
+        $this->authorizeDocumentAccess($r, 'documents.view', ['customers.view']);
         $record = Customer::findOrFail($customer);
         BranchAccess::ensure($r->user(), $record->branch_id);
 
@@ -27,19 +44,20 @@ class DocumentController extends Controller
 
     public function store(Request $r, int $customer)
     {
-        Gate::authorize('documents.create');
+        $this->authorizeDocumentAccess($r, 'documents.create', ['customers.create', 'customers.update']);
         $record = Customer::findOrFail($customer);
         BranchAccess::ensure($r->user(), $record->branch_id);
         $data = $r->validate([
             'type' => 'required|in:nic_front,nic_back,photo,supporting',
             'subtype' => 'nullable|string|max:64',
             'label' => 'nullable|string|max:255',
-            'file' => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120',
+            'file' => 'required|file|mimes:jpg,jpeg,png,webp,pdf|max:5120',
         ]);
         $file = $data['file'];
         $bytes = $file->get();
         $reference = (string) Str::uuid();
         $path = 'customer-documents/'.$reference.'.enc';
+        Storage::disk('local')->makeDirectory('customer-documents');
         abort_unless(Storage::disk('local')->put($path, Crypt::encryptString($bytes)), 500, 'Document storage failed.');
         try {
             return DB::transaction(function () use ($r, $record, $data, $file, $bytes, $reference, $path) {
@@ -67,14 +85,17 @@ class DocumentController extends Controller
 
     public function download(Request $r, int $id)
     {
-        Gate::authorize('documents.view');
+        $this->authorizeDocumentAccess($r, 'documents.view', ['customers.view']);
         $document = CustomerDocument::with('customer')->findOrFail($id);
         BranchAccess::ensure($r->user(), $document->customer->branch_id);
         $bytes = Crypt::decryptString(Storage::disk('local')->get($document->path));
         abort_unless(hash_equals($document->sha256, hash('sha256', $bytes)), 500, 'Document integrity check failed.');
         app(AuditService::class)->record($r->user()->id, $document->customer->branch_id, 'documents.download', 'document', $id);
         $extension = match ($document->mime) {
-            'image/jpeg' => 'jpg','image/png' => 'png',default => 'pdf'
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => 'pdf',
         };
 
         return response($bytes)->header('Content-Type', $document->mime)->header('Content-Disposition', 'attachment; filename="'.$document->reference.'.'.$extension.'"')->header('Cache-Control', 'no-store')->header('X-Content-Type-Options', 'nosniff')->header('Content-Security-Policy', 'sandbox');
