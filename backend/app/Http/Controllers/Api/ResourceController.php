@@ -15,6 +15,7 @@ use App\Models\SaleItem;
 use App\Models\InstallmentAccount;
 use App\Models\Trip;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Services\AuditService;
 use App\Support\BranchAccess;
 use App\Support\Resources;
@@ -104,13 +105,41 @@ class ResourceController extends Controller
                 });
             } else {
                 $query->where(function ($q) use ($resource, $r) {
-                    $term = '%'.$r->input('search').'%';
+                    $rawSearch = trim((string) $r->input('search'));
+                    $term = '%'.$rawSearch.'%';
+                    $normalizedId = ltrim($rawSearch, '#');
+                    $numericId = ctype_digit($normalizedId)
+                        ? (int) $normalizedId
+                        : (preg_match('/^(?:CUS|GR|GUAR|ID)-?(\d+)$/i', $rawSearch, $idMatches) ? (int) $idMatches[1] : null);
+
                     $q->where($resource === 'vehicles' ? 'registration_number' : 'name', 'like', $term);
                     if ($resource === 'guarantors') {
-                        $q->orWhere('identity_number', 'like', $term)->orWhere('phone', 'like', $term);
+                        if ($numericId !== null) {
+                            $q->orWhere('id', $numericId);
+                        }
+                        $q->orWhere('identity_number', 'like', $term)
+                            ->orWhere('phone', 'like', $term)
+                            ->orWhere('address', 'like', $term)
+                            ->orWhere('employer_name', 'like', $term)
+                            ->orWhere('occupation', 'like', $term)
+                            ->orWhere('relationship', 'like', $term)
+                            ->orWhere('notes', 'like', $term);
                     }
                     if ($resource === 'customers') {
-                        $q->orWhere('identity_number', 'like', $term)->orWhere('phone', 'like', $term)->orWhere('code', 'like', $term);
+                        if ($numericId !== null) {
+                            $q->orWhere('id', $numericId);
+                        }
+                        $q->orWhere('identity_number', 'like', $term)
+                            ->orWhere('phone', 'like', $term)
+                            ->orWhere('secondary_phone', 'like', $term)
+                            ->orWhere('code', 'like', $term)
+                            ->orWhere('email', 'like', $term)
+                            ->orWhere('address', 'like', $term)
+                            ->orWhere('employer', 'like', $term)
+                            ->orWhere('designation', 'like', $term)
+                            ->orWhere('guarantor_name', 'like', $term)
+                            ->orWhere('guarantor_nic', 'like', $term)
+                            ->orWhere('guarantor_phone', 'like', $term);
                     }
                     if ($resource === 'staff') {
                         $q->orWhere('code', 'like', $term)->orWhere('designation', 'like', $term)->orWhere('phone', 'like', $term)->orWhere('email', 'like', $term);
@@ -601,6 +630,33 @@ class ResourceController extends Controller
             if (in_array($resource, ['warehouses', 'vehicles'])) {
                 InventoryLocation::updateOrCreate([$resource === 'warehouses' ? 'warehouse_id' : 'vehicle_id' => $record->id],
                     ['branch_id' => $record->branch_id, 'name' => $record->name ?? $record->registration_number, 'type' => $resource === 'warehouses' ? 'warehouse' : 'vehicle']);
+            }
+            if ($resource === 'branches' && ! $id && ! Warehouse::where('branch_id', $record->id)->exists()) {
+                $baseName = trim(preg_replace('/\s*\(Head Office\)\s*/i', '', (string) $record->name));
+                $baseName = $baseName !== '' ? $baseName : (string) $record->name;
+                $codeSuffix = strtoupper(trim((string) $record->code));
+
+                Warehouse::create([
+                    'branch_id' => $record->id,
+                    'code' => 'SHW-' . $codeSuffix,
+                    'name' => $baseName . ' Showroom',
+                    'warehouse_type' => Warehouse::TYPE_SHOWROOM,
+                    'address' => $record->address,
+                    'phone' => $record->phone,
+                    'email' => $record->email,
+                    'active' => true,
+                ]);
+
+                Warehouse::create([
+                    'branch_id' => $record->id,
+                    'code' => 'WH-' . $codeSuffix,
+                    'name' => $baseName . ' Warehouse',
+                    'warehouse_type' => Warehouse::TYPE_WAREHOUSE,
+                    'address' => $record->address,
+                    'phone' => $record->phone,
+                    'email' => $record->email,
+                    'active' => true,
+                ]);
             }
             $audit->record($r->user()->id, $record->branch_id, $resource.'.'.($id ? 'update' : 'create'), $resource, $record->id,
                 array_diff_key($record->getChanges(), array_flip(['identity_number'])));
