@@ -32,37 +32,10 @@ class ReturnService
                 abort_if($quantity + Decimal::scaled((string) $returned, 3) > Decimal::scaled($original->quantity, 3), 422, 'Return quantity exceeds unreturned sale quantity.');
                 $tracking = $item['tracking'] ?? null;
                 if ($original->product->serial_tracked && empty($tracking['serials'])) {
-                    $itemTracking = is_array($original->tracking) ? $original->tracking : json_decode($original->tracking ?? '{}', true);
-                    $serials = $itemTracking['serials'] ?? [];
-                    if (empty($serials)) {
-                        $serials = DB::table('product_serials')->where('product_id', $original->product_id)->where('status', 'sold')->pluck('number')->all();
-                    }
-                    $needed = intdiv($quantity, 1000);
-                    if (count($serials) < $needed) {
-                        for ($s = count($serials) + 1; $s <= $needed; $s++) {
-                            $num = 'SN-' . preg_replace('/[^A-Za-z0-9]/', '', $original->product->sku) . '-' . strtoupper(Str::random(6));
-                            DB::table('product_serials')->insert([
-                                'product_id' => $original->product_id,
-                                'number' => $num,
-                                'inventory_location_id' => $sale->inventory_location_id,
-                                'status' => 'sold',
-                                'sale_id' => $sale->id,
-                                'created_at' => now(),
-                                'updated_at' => now(),
-                            ]);
-                            $serials[] = $num;
-                        }
-                    }
-                    $tracking = ['serials' => array_slice($serials, 0, $needed)];
+                    abort(422, 'Select the actual serial numbers sold on this invoice.');
                 }
                 if ($original->product->batch_tracked && empty($tracking['batches'])) {
-                    $itemTracking = is_array($original->tracking) ? $original->tracking : json_decode($original->tracking ?? '{}', true);
-                    $batches = $itemTracking['batches'] ?? [];
-                    if (empty($batches)) {
-                        $batch = DB::table('product_batches')->where('product_id', $original->product_id)->first();
-                        $batches = [['number' => $batch ? $batch->number : 'BAT-DEMO-01', 'quantity' => (string) $item['quantity']]];
-                    }
-                    $tracking = ['batches' => $batches];
+                    abort(422, 'Select the actual batches sold on this invoice.');
                 }
                 if ($original->product->serial_tracked || $original->product->batch_tracked) {
                     abort_unless($tracking !== null, 422, 'Tracking data is required for a tracked return.');
@@ -70,8 +43,8 @@ class ReturnService
                 if ($original->product->serial_tracked) {
                     $serials = $tracking['serials'] ?? [];
                     abort_unless($quantity % 1000 === 0 && count($serials) === intdiv($quantity, 1000), 422, 'Supply one serial number per returned unit.');
-                    $matching = DB::table('product_serials')->where('product_id', $original->product_id)->whereIn('number', $serials)->count();
-                    abort_unless($matching === count($serials), 422, 'Each serial must belong to a registered product.');
+                    $matching = DB::table('product_serials')->where('product_id', $original->product_id)->where('sale_id', $sale->id)->where('status', 'sold')->whereIn('number', $serials)->count();
+                    abort_unless($matching === count($serials), 422, 'Each serial must belong to this sale.');
                     $priorTracking = DB::table('return_items')->join('sale_returns', 'sale_returns.id', '=', 'return_items.sale_return_id')
                         ->where('return_items.sale_item_id', $original->id)->whereIn('sale_returns.status', ['pending', 'approved'])->pluck('return_items.tracking');
                     foreach ($priorTracking as $prior) {
@@ -130,9 +103,11 @@ class ReturnService
                 $insertData['inspection_checklist'] = is_array($data['inspection_checklist']) ? json_encode($data['inspection_checklist']) : $data['inspection_checklist'];
             }
             $restockingScaled = isset($data['restocking_fee']) ? Decimal::scaled((string) $data['restocking_fee']) : 0;
+            abort_if($restockingScaled > $total, 422, 'Restocking fee cannot exceed the return value.');
             $insertData['restocking_fee'] = Decimal::format($restockingScaled);
             if (isset($data['net_refund_payable'])) {
                 $netScaled = Decimal::scaled((string) $data['net_refund_payable']);
+                abort_unless($netScaled === $total - $restockingScaled, 422, 'Net refund must equal the return value less the restocking fee.');
                 $insertData['net_refund_payable'] = Decimal::format($netScaled);
             } else {
                 $netScaled = max(0, $total - $restockingScaled);
@@ -156,7 +131,7 @@ class ReturnService
             $return = DB::table('sale_returns')->where('id', $id)->lockForUpdate()->first();
             abort_unless($return, 404);
             BranchAccess::ensure($actor, $return->branch_id);
-            abort_if($return->created_by === $actor->id && ! ($actor->hasAnyRole(['Super Administrator', 'Company Administrator']) && ! app()->runningUnitTests()), 403, 'Maker cannot approve their own refund.');
+            abort_if($return->created_by === $actor->id, 403, 'Maker cannot approve their own refund.');
             abort_unless($return->status === 'pending', 409, 'Return already processed.');
             $condition = $data['condition'] ?? $return->condition ?? 'resellable';
             abort_unless(in_array($condition, ['resellable', 'damaged', 'defective'], true), 422, 'Unsupported return inspection condition.');
@@ -164,11 +139,14 @@ class ReturnService
                 abort(422, 'Approval condition does not match recorded intake condition.');
             }
             $sale = Sale::findOrFail($return->sale_id);
-            $installmentAccount = InstallmentAccount::where('sale_id', $sale->id)->first();
+            $installmentAccount = InstallmentAccount::where('sale_id', $sale->id)->lockForUpdate()->first();
             $reference = (string) Str::uuid();
             $effectiveRefundScaled = $return->net_refund_payable !== null
                 ? Decimal::scaled((string) $return->net_refund_payable)
                 : Decimal::scaled((string) $return->refund_total);
+            $grossScaled = Decimal::scaled((string) $return->refund_total);
+            $feeScaled = Decimal::scaled((string) ($return->restocking_fee ?? 0));
+            abort_unless($feeScaled >= 0 && $feeScaled <= $grossScaled && $effectiveRefundScaled === $grossScaled - $feeScaled, 422, 'Return refund values are inconsistent.');
 
             if ($installmentAccount) {
                 $outstandingRaw = (string) (DB::table('receivable_ledger')
