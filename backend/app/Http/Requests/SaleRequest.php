@@ -65,6 +65,6 @@ class SaleRequest extends FormRequest
             'guarantor_ids' => 'sometimes|array|max:2', 'guarantor_ids.*' => 'integer|distinct|exists:guarantors,id',
             'order_discount' => 'sometimes|nullable|numeric|min:0|max:99999999|decimal:0,2',
             'tax_rate' => 'sometimes|nullable|numeric|min:0|max:1|decimal:0,4',
-            'payments.*.method' => 'required|in:cash,card,bank_transfer', 'payments.*.external_reference' => 'nullable|string|max:255', 'items.*.discount_percent'=>'sometimes|numeric|between:0,100|decimal:0,4'] + \App\Support\TrackingRules::for('items.*.tracking');
+            'payments.*.method' => 'required|in:cash,card,bank_transfer,cheque', 'payments.*.external_reference' => 'nullable|string|max:255', 'items.*.discount_percent'=>'sometimes|numeric|between:0,100|decimal:0,4'] + \App\Support\TrackingRules::for('items.*.tracking');
     }
 }
