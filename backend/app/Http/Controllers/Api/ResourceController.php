@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\ResourceRequest;
 use App\Models\Branch;
 use App\Models\Company;
+use App\Models\Customer;
 use App\Models\InventoryLocation;
 use App\Models\Product;
 use App\Models\ProductSerial;
@@ -520,19 +521,32 @@ class ResourceController extends Controller
                 $stock = (float) $r->input('stock');
                 $location = null;
                 if ($r->filled('location_id')) {
-                    $location = InventoryLocation::where('type', 'warehouse')->findOrFail((int) $r->input('location_id'));
+                    $location = InventoryLocation::with('warehouse')->where('type', 'warehouse')->findOrFail((int) $r->input('location_id'));
                 } elseif ($r->filled('warehouse_id')) {
-                    $location = InventoryLocation::where('type', 'warehouse')
+                    $location = InventoryLocation::with('warehouse')->where('type', 'warehouse')
                         ->where('warehouse_id', (int) $r->input('warehouse_id'))
                         ->firstOrFail();
                 } else {
-                    $locQuery = InventoryLocation::where('type', 'warehouse');
+                    $locQuery = InventoryLocation::with('warehouse')
+                        ->join('warehouses as w', 'w.id', '=', 'inventory_locations.warehouse_id')
+                        ->where('inventory_locations.type', 'warehouse')
+                        ->where('w.active', true)
+                        ->select('inventory_locations.*');
                     if (! $r->user()->hasRole('Super Administrator')) {
-                        $locQuery->whereIn('branch_id', $r->user()->branches()->select('branches.id'));
+                        $locQuery->whereIn('inventory_locations.branch_id', $r->user()->branches()->select('branches.id'));
                     }
-                    $location = $locQuery->orderBy('id')->firstOrFail();
+                    $location = (clone $locQuery)
+                        ->whereIn('w.warehouse_type', ['showroom', 'branch_store'])
+                        ->orderBy('inventory_locations.id')
+                        ->first()
+                        ?? $locQuery->orderBy('inventory_locations.id')->firstOrFail();
                 }
                 BranchAccess::ensure($r->user(), $location->branch_id);
+                abort_if(
+                    $location->warehouse && $location->warehouse->isReserveWarehouse(),
+                    422,
+                    'Initial product stock must be received into a Showroom first; transfer to Warehouse after approval.'
+                );
 
                 $deltaScaled = \App\Support\Decimal::scaled(number_format($stock, 3, '.', ''), 3);
                 $trackingPayload = [];
@@ -766,5 +780,50 @@ class ResourceController extends Controller
                 'status' => $contract->status === 'active' ? 'On Track' : ($contract->status === 'overdue' ? 'Arrears' : 'Settled'),
             ];
         });
+    }
+
+    public function checkCustomerNic(Request $r)
+    {
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('customers.create') || $user->can('customers.update') || $user->can('customers.view')),
+            403,
+            'This action is unauthorized.'
+        );
+
+        $data = $r->validate([
+            'nic' => 'required|string|max:40',
+            'exclude_id' => 'nullable|integer|min:1',
+        ]);
+
+        $normalized = strtoupper(trim((string) $data['nic']));
+        if ($normalized === '') {
+            return response()->json(['exists' => false, 'customer' => null]);
+        }
+
+        $query = Customer::with('branch:id,name')
+            ->whereRaw('UPPER(TRIM(identity_number)) = ?', [$normalized]);
+
+        if (! empty($data['exclude_id'])) {
+            $query->where('id', '!=', (int) $data['exclude_id']);
+        }
+
+        $existing = $query->first();
+        if (! $existing) {
+            return response()->json(['exists' => false, 'customer' => null]);
+        }
+
+        $canSeeDetails = BranchAccess::allows($user, (int) $existing->branch_id);
+
+        return response()->json([
+            'exists' => true,
+            'customer' => $canSeeDetails ? [
+                'id' => $existing->id,
+                'name' => $existing->name,
+                'code' => $existing->code,
+                'branch_id' => $existing->branch_id,
+                'branch_name' => $existing->branch?->name,
+            ] : null,
+        ]);
     }
 }
