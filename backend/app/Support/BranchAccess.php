@@ -31,7 +31,9 @@ class BranchAccess
 
     public static function query(Builder $query, User $user): Builder
     {
-        return $user->hasRole('Super Administrator') ? $query : $query->whereIn('branch_id', $user->branches()->select('branches.id'));
+        return $user->hasRole('Super Administrator')
+            ? $query
+            : $query->whereIn($query->getModel()->qualifyColumn('branch_id'), $user->branches()->select('branches.id'));
     }
 
     public static function ensure(User $user, int $branchId): void
