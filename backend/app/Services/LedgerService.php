@@ -75,9 +75,23 @@ class LedgerService
 
         $locations = DB::table('inventory_locations as il')
             ->leftJoin('branches as b', 'b.id', '=', 'il.branch_id')
+            ->leftJoin('warehouses as w', 'w.id', '=', 'il.warehouse_id')
             ->when($allowedBranchIds !== null, fn ($q) => $q->whereIn('il.branch_id', $allowedBranchIds ?: [-1]))
             ->orderBy('il.name')
-            ->get(['il.id', 'il.name', 'il.type', 'il.branch_id', 'b.name as branch_name'])
+            ->get(['il.id', 'il.name', 'il.type', 'il.branch_id', 'il.warehouse_id', 'w.warehouse_type', 'b.name as branch_name'])
+            ->map(function ($loc) {
+                if ($loc->type === 'vehicle') {
+                    $loc->facility_role = 'vehicle';
+                } elseif (in_array($loc->warehouse_type, ['warehouse', 'central_hub'], true)) {
+                    $loc->facility_role = 'warehouse';
+                } elseif (in_array($loc->warehouse_type, ['showroom', 'branch_store'], true) || str_contains(strtolower((string) $loc->name), 'showroom')) {
+                    $loc->facility_role = 'showroom';
+                } else {
+                    $loc->facility_role = 'warehouse';
+                }
+
+                return $loc;
+            })
             ->all();
 
         $staff = DB::table('staff as s')
@@ -109,6 +123,7 @@ class LedgerService
             'Pre-Orders',
             'Workshop Services',
             'Inventory Adjustments',
+            'Inventory Transfers',
             'Fleet Maintenance',
             'Fixed Assets',
         ];
@@ -121,6 +136,11 @@ class LedgerService
             'branches' => $branches,
             'accounts' => AccountingIntegrationController::chartOfAccounts(),
             'sources' => $glSources,
+            'facility_roles' => [
+                ['id' => 'showroom', 'label' => 'Showroom'],
+                ['id' => 'warehouse', 'label' => 'Warehouse'],
+                ['id' => 'vehicle', 'label' => 'Mobile Vehicle'],
+            ],
             'customers' => $customers,
             'suppliers' => $suppliers,
             'bank_accounts' => $bankAccounts,
@@ -793,26 +813,29 @@ class LedgerService
                 ->join('purchases as pur', 'pur.id', '=', 'pr.purchase_id')
                 ->leftJoin('suppliers as sup', 'sup.id', '=', 'pur.supplier_id')
                 ->leftJoin('branches as b', 'b.id', '=', 'pr.branch_id')
+                ->leftJoin('warehouses as w', 'w.id', '=', 'pr.warehouse_id')
                 ->whereDate('pr.received_at', '<=', $endDate)
                 ->when($supplierId !== null, fn ($q) => $q->where('pur.supplier_id', $supplierId))
                 ->when($branchScope['ids'] !== null, fn ($q) => $q->whereIn('pr.branch_id', $branchScope['ids'] ?: [-1]))
                 ->select(
                     'pr.id', 'pr.purchase_id', 'pr.grn_number', 'pr.supplier_invoice', 'pr.total_received_value', 'pr.received_at',
-                    'pur.document_number as po_number', 'sup.name as supplier_name', 'b.name as branch_name'
+                    'pur.document_number as po_number', 'sup.name as supplier_name', 'b.name as branch_name', 'w.name as warehouse_name'
                 )
                 ->get()
             : collect();
 
         foreach ($grns as $grn) {
             $ref = (string) ($grn->grn_number ?: $grn->supplier_invoice ?: ('GRN-' . $grn->id));
+            $facilityLabel = trim((string) ($grn->warehouse_name ?: ''));
+            $branchCounterparty = trim((string) ($grn->branch_name ?: 'Branch')) . ($facilityLabel !== '' ? " ({$facilityLabel})" : '');
             $events[] = [
                 'date' => substr((string) $grn->received_at, 0, 10),
                 'sort_ts' => (string) $grn->received_at . '-1',
                 'reference' => $ref,
                 'source' => 'GRN / Purchase Bill',
                 'entity' => (string) ($grn->supplier_name ?: 'Trade Supplier'),
-                'counterparty' => (string) ($grn->branch_name ?: 'Branch'),
-                'description' => "Goods Received {$ref} against PO " . ($grn->po_number ?: $grn->purchase_id) . ($grn->supplier_invoice ? " (Inv {$grn->supplier_invoice})" : ''),
+                'counterparty' => $branchCounterparty,
+                'description' => "Goods Received into " . ($facilityLabel !== '' ? $facilityLabel : 'Showroom') . " ({$ref}, PO " . ($grn->po_number ?: $grn->purchase_id) . ")" . ($grn->supplier_invoice ? " [Inv {$grn->supplier_invoice}]" : ''),
                 'debit_cents' => 0,
                 'credit_cents' => $this->toCents($grn->total_received_value),
             ];
@@ -1029,10 +1052,12 @@ class LedgerService
         $productId = isset($filters['product_id']) && $filters['product_id'] !== '' ? (int) $filters['product_id'] : null;
         $locationId = isset($filters['location_id']) && $filters['location_id'] !== '' ? (int) $filters['location_id'] : null;
         $movementType = trim((string) ($filters['movement_type'] ?? ''));
+        $facilityRoleFilter = trim((string) ($filters['facility_role'] ?? ''));
 
         $movements = DB::table('stock_movements as sm')
             ->join('products as p', 'p.id', '=', 'sm.product_id')
             ->join('inventory_locations as il', 'il.id', '=', 'sm.inventory_location_id')
+            ->leftJoin('warehouses as w', 'w.id', '=', 'il.warehouse_id')
             ->leftJoin('branches as b', 'b.id', '=', 'il.branch_id')
             ->leftJoin('users as u', 'u.id', '=', 'sm.actor_id')
             ->whereDate('sm.created_at', '<=', $endDate)
@@ -1043,38 +1068,79 @@ class LedgerService
             ->select(
                 'sm.id', 'sm.reference', 'sm.quantity', 'sm.unit_cost', 'sm.type', 'sm.reason', 'sm.created_at',
                 'p.name as product_name', 'p.sku', 'p.cost_price as product_cost',
-                'il.name as location_name', 'b.name as branch_name', 'u.name as actor_name'
+                'il.name as location_name', 'il.type as location_type', 'il.branch_id', 'w.warehouse_type',
+                'b.name as branch_name', 'u.name as actor_name'
             )
             ->orderBy('sm.created_at')
             ->orderBy('sm.id')
             ->get();
 
+        $showroomBranchIds = DB::table('warehouses')
+            ->whereIn('warehouse_type', ['showroom', 'branch_store'])
+            ->pluck('branch_id')
+            ->flip()
+            ->all();
+
+        $resolveRole = static function ($row) use ($showroomBranchIds): string {
+            if ($row->location_type === 'vehicle') {
+                return 'vehicle';
+            }
+            if (in_array($row->warehouse_type, ['warehouse', 'central_hub'], true)) {
+                return 'warehouse';
+            }
+            if (in_array($row->warehouse_type, ['showroom', 'branch_store'], true) || str_contains(strtolower((string) $row->location_name), 'showroom')) {
+                return 'showroom';
+            }
+            return isset($showroomBranchIds[$row->branch_id]) ? 'warehouse' : 'showroom';
+        };
+
         $openingQty = 0.0;
         $openingValCents = 0;
+        $roleClosingQty = ['showroom' => 0.0, 'warehouse' => 0.0, 'vehicle' => 0.0];
+        $roleClosingCents = ['showroom' => 0, 'warehouse' => 0, 'vehicle' => 0];
         $filteredPre = [];
 
         foreach ($movements as $m) {
-            $date = substr((string) $m->created_at, 0, 10);
+            $role = $resolveRole($m);
             $qty = (float) $m->quantity;
             $unitCost = (float) $m->unit_cost > 0 ? (float) $m->unit_cost : (float) $m->product_cost;
             $valueCents = $this->toCents(abs($qty) * $unitCost);
             $dr = $qty > 0 ? $valueCents : 0;
             $cr = $qty < 0 ? $valueCents : 0;
 
+            $roleClosingQty[$role] += $qty;
+            $roleClosingCents[$role] += $dr - $cr;
+
+            if ($facilityRoleFilter !== '' && $role !== $facilityRoleFilter) {
+                continue;
+            }
+
+            $date = substr((string) $m->created_at, 0, 10);
             if ($date < $startDate) {
                 $openingQty += $qty;
                 $openingValCents += $dr - $cr;
                 continue;
             }
 
+            $roleTag = match ($role) {
+                'showroom' => 'Showroom',
+                'warehouse' => 'Warehouse',
+                'vehicle' => 'Vehicle',
+            };
+            $sourceLabel = ucwords(str_replace('_', ' ', (string) $m->type));
+            if ($m->type === 'transfer') {
+                $sourceLabel = $qty > 0 ? "Transfer In ({$roleTag})" : "Transfer Out ({$roleTag})";
+            }
+
             $filteredPre[] = [
                 'id' => 'inv-' . $m->id,
                 'date' => $date,
                 'reference' => strtoupper(substr((string) $m->reference, 0, 12)),
-                'source' => ucwords(str_replace('_', ' ', (string) $m->type)),
+                'source' => $sourceLabel,
                 'entity' => "{$m->product_name} ({$m->sku})",
                 'sku' => (string) $m->sku,
-                'counterparty' => "{$m->location_name}" . ($m->branch_name ? " — {$m->branch_name}" : ''),
+                'facility_role' => $role,
+                'counterparty' => "[{$roleTag}] {$m->location_name}" . ($m->branch_name ? " — {$m->branch_name}" : ''),
                 'description' => (string) ($m->reason ?: ucfirst((string) $m->type)) . ($m->actor_name ? " [{$m->actor_name}]" : ''),
                 'qty_in' => $qty > 0 ? round($qty, 3) : 0.0,
                 'qty_out' => $qty < 0 ? round(abs($qty), 3) : 0.0,
@@ -1138,6 +1204,11 @@ class LedgerService
             $labelParts[] = $locName;
         }
 
+        if ($facilityRoleFilter !== '') {
+            $roleName = ucfirst($facilityRoleFilter) . ' Facilities';
+            $labelParts[] = $roleName;
+        }
+
         return [
             'entity_label' => implode(' @ ', $labelParts),
             'summary' => [
@@ -1147,6 +1218,12 @@ class LedgerService
                 'total_qty_in' => round($totQtyIn, 3),
                 'total_qty_out' => round($totQtyOut, 3),
                 'closing_qty' => round($runningQty, 3),
+                'showroom_closing_qty' => round($roleClosingQty['showroom'], 3),
+                'warehouse_closing_qty' => round($roleClosingQty['warehouse'], 3),
+                'vehicle_closing_qty' => round($roleClosingQty['vehicle'], 3),
+                'showroom_closing_value' => $this->fromCents(max(0, $roleClosingCents['showroom'])),
+                'warehouse_closing_value' => $this->fromCents(max(0, $roleClosingCents['warehouse'])),
+                'vehicle_closing_value' => $this->fromCents(max(0, $roleClosingCents['vehicle'])),
                 'total_debit' => $this->fromCents($totDr),
                 'total_credit' => $this->fromCents($totCr),
                 'closing_balance' => $this->fromCents(abs($runningCents)),
