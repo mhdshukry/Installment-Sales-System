@@ -18,4 +18,15 @@ class ResourceRequest extends FormRequest
     {
         return Resources::rules($this->route('resource'), $this->route('id') ? (int) $this->route('id') : null);
     }
+
+    public function messages(): array
+    {
+        if ($this->route('resource') === 'customers') {
+            return [
+                'identity_number.unique' => 'Customer already exists with this NIC.',
+            ];
+        }
+
+        return [];
+    }
 }
