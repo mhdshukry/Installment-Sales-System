@@ -15,12 +15,26 @@ class InventoryController extends Controller
 {
     public function batches(Request $r)
     {
-        Gate::authorize('inventory.view');
         $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('warehouses.view')
+                || $user->can('sales.create')
+                || $user->can('purchases.view')
+                || $user->can('purchases.create')
+                || $user->can('reports.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
         $canViewCost = $user && (
             $user->hasRole('Super Administrator')
-            || $user->hasPermissionTo('inventory.view_cost')
-            || $user->hasPermissionTo('products.view_cost')
+            || $user->can('inventory.view_cost')
+            || $user->can('products.view_cost')
         );
 
         $data = $r->validate(['product_id' => 'sometimes|integer|exists:products,id', 'per_page' => 'sometimes|integer|min:1|max:100']);
@@ -193,16 +207,43 @@ class InventoryController extends Controller
 
     public function locations(Request $r)
     {
-        Gate::authorize('inventory.view');
         $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('warehouses.view')
+                || $user->can('warehouses.create')
+                || $user->can('warehouses.update')
+                || $user->can('sales.create')
+                || $user->can('sales.view')
+                || $user->can('purchases.view')
+                || $user->can('purchases.create')
+                || $user->can('purchases.approve')
+                || $user->can('installments.create')
+                || $user->can('installments.view')
+                || $user->can('returns.view')
+                || $user->can('returns.create')
+                || $user->can('service.view')
+                || $user->can('service.create')
+                || $user->can('trips.view')
+                || $user->can('trips.manage')
+                || $user->can('trips.approve')
+                || $user->can('trips.operate')
+                || $user->can('reports.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
         $canViewCost = $user && (
             $user->hasRole('Super Administrator')
-            || $user->hasPermissionTo('inventory.view_cost')
-            || $user->hasPermissionTo('products.view_cost')
+            || $user->can('inventory.view_cost')
+            || $user->can('products.view_cost')
         );
 
         $perPage = (int) $r->query('per_page', 50);
-        $valuationExpr = $canViewCost ? 'COALESCE(SUM(quantity * average_cost), 0)' : '0';
 
         $locQuery = BranchAccess::query(InventoryLocation::query(), $r->user());
         if ($r->filled('branch_id')) {
@@ -211,9 +252,20 @@ class InventoryController extends Controller
             $locQuery->where('branch_id', $bId);
         }
 
+        $locQuery->select('inventory_locations.*');
+        if ($canViewCost) {
+            $locQuery->selectSub(
+                DB::table('stock_balances')
+                    ->selectRaw('COALESCE(SUM(quantity * average_cost), 0)')
+                    ->whereColumn('inventory_location_id', 'inventory_locations.id'),
+                'valuation_lkr'
+            );
+        } else {
+            // Avoid a non-aggregated scalar subquery on stock_balances which triggers SQL error 1242 when a location holds multiple products.
+            $locQuery->selectRaw('0 as valuation_lkr');
+        }
+
         $paginated = $locQuery
-            ->select('inventory_locations.*')
-            ->selectSub(DB::table('stock_balances')->selectRaw($valuationExpr)->whereColumn('inventory_location_id', 'inventory_locations.id'), 'valuation_lkr')
             ->with(['branch:id,name,code,address,phone', 'warehouse:id,branch_id,name,code,warehouse_type,address,manager,phone,email,bin_capacity,operating_hours,security_type,active', 'vehicle:id,registration_number,make,model'])
             ->withCount('balances')
             ->withSum('balances as total_units', 'quantity')
@@ -236,27 +288,97 @@ class InventoryController extends Controller
 
     public function balances(Request $r, int $location)
     {
-        Gate::authorize('inventory.view');
-        $record = InventoryLocation::findOrFail($location);
-        BranchAccess::ensure($r->user(), $record->branch_id);
-
         $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('warehouses.view')
+                || $user->can('sales.create')
+                || $user->can('sales.view')
+                || $user->can('purchases.view')
+                || $user->can('purchases.create')
+                || $user->can('installments.create')
+                || $user->can('trips.view')
+                || $user->can('trips.manage')
+                || $user->can('trips.approve')
+                || $user->can('trips.operate')
+                || $user->can('reports.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
+        $record = InventoryLocation::findOrFail($location);
+        BranchAccess::ensure($user, $record->branch_id);
+
         $canViewCost = $user && (
             $user->hasRole('Super Administrator')
-            || $user->hasPermissionTo('inventory.view_cost')
-            || $user->hasPermissionTo('products.view_cost')
+            || $user->can('inventory.view_cost')
+            || $user->can('products.view_cost')
         );
 
-        $perPage = (int) $r->query('per_page', 50);
+        $maxPerPage = $r->boolean('compact') ? 10000 : 250;
+        $perPage = min(max(1, (int) $r->query('per_page', 50)), $maxPerPage);
+        if ($r->boolean('compact')) {
+            return $record->balances()
+                ->select(['id', 'inventory_location_id', 'product_id', 'quantity', 'reserved', 'quarantined'])
+                ->orderBy('product_id')
+                ->paginate($perPage);
+        }
+
         $paginated = $record->balances()
-            ->with(['product' => fn ($q) => $q->with('variantRecord.parent')->withCount('variants')])
+            ->with([
+                'product' => fn ($q) => $q
+                    ->with(['category', 'brand', 'variantRecord.parent.category', 'variantRecord.parent.brand'])
+                    ->withCount('variants'),
+            ])
             ->orderBy('product_id')
             ->paginate($perPage);
+
+        $productModels = [];
+        foreach ($paginated->getCollection() as $balance) {
+            if ($balance->product) {
+                $productModels[] = $balance->product;
+                if ($balance->product->relationLoaded('variantRecord') && $balance->product->variantRecord?->parent) {
+                    $productModels[] = $balance->product->variantRecord->parent;
+                }
+            }
+        }
+
+        if ($productModels !== []) {
+            $productIds = array_values(array_unique(array_map(fn ($p) => (int) $p->id, $productModels)));
+            $stats = DB::table('stock_balances')
+                ->whereIn('product_id', $productIds)
+                ->groupBy('product_id')
+                ->select([
+                    'product_id',
+                    DB::raw('COALESCE(SUM(quantity), 0) as total_qty'),
+                    DB::raw('COALESCE(SUM(CASE WHEN quantity > 0 THEN quantity ELSE 0 END), 0) as pos_qty'),
+                    DB::raw('COALESCE(SUM(CASE WHEN quantity > 0 THEN quantity * average_cost ELSE 0 END), 0) as pos_val'),
+                ])
+                ->get()
+                ->keyBy('product_id');
+
+            foreach ($productModels as $product) {
+                $row = $stats->get($product->id);
+                $product->scopedStock = $row ? (float) $row->total_qty : 0.0;
+                if ($row && (float) $row->pos_qty > 0) {
+                    $product->scopedAverageCost = number_format((float) $row->pos_val / (float) $row->pos_qty, 2, '.', '');
+                } else {
+                    $product->scopedAverageCost = number_format((float) ($product->cost_price ?? 0), 2, '.', '');
+                }
+            }
+        }
 
         if (!$canViewCost) {
             $paginated->getCollection()->each(function ($b) {
                 $b->makeHidden(['average_cost']);
                 $b->product?->makeHidden(['cost_price', 'average_cost']);
+                if ($b->product?->relationLoaded('variantRecord') && $b->product->variantRecord?->parent) {
+                    $b->product->variantRecord->parent->makeHidden(['cost_price', 'average_cost']);
+                }
             });
         }
 
@@ -265,15 +387,26 @@ class InventoryController extends Controller
 
     public function movements(Request $r, int $location)
     {
-        Gate::authorize('inventory.view');
-        $record = InventoryLocation::findOrFail($location);
-        BranchAccess::ensure($r->user(), $record->branch_id);
-
         $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('warehouses.view')
+                || $user->can('reports.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
+        $record = InventoryLocation::findOrFail($location);
+        BranchAccess::ensure($user, $record->branch_id);
+
         $canViewCost = $user && (
             $user->hasRole('Super Administrator')
-            || $user->hasPermissionTo('inventory.view_cost')
-            || $user->hasPermissionTo('products.view_cost')
+            || $user->can('inventory.view_cost')
+            || $user->can('products.view_cost')
         );
 
         $perPage = (int) $r->query('per_page', 50);
@@ -342,7 +475,12 @@ class InventoryController extends Controller
 
     public function transfers(Request $r)
     {
-        Gate::authorize('inventory.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('inventory.view') || $user->can('inventory.approve') || $user->can('inventory.transfer')),
+            403,
+            'This action is unauthorized.'
+        );
 
         $query = DB::table('stock_adjustment_requests as r')
             ->leftJoin('branches as b', 'b.id', '=', 'r.branch_id')
@@ -468,7 +606,12 @@ class InventoryController extends Controller
 
     public function requests(Request $r)
     {
-        Gate::authorize('inventory.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('inventory.view') || $user->can('inventory.transfer') || $user->can('inventory.approve') || $user->can('inventory.adjust')),
+            403,
+            'This action is unauthorized.'
+        );
         $query = DB::table('stock_adjustment_requests as r')
             ->leftJoin('branches as b', 'b.id', '=', 'r.branch_id')
             ->leftJoin('users as u1', 'u1.id', '=', 'r.created_by')
@@ -526,7 +669,12 @@ class InventoryController extends Controller
 
     public function request(Request $r, int $id)
     {
-        Gate::authorize('inventory.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('inventory.view') || $user->can('inventory.approve') || $user->can('inventory.transfer') || $user->can('inventory.adjust')),
+            403,
+            'This action is unauthorized.'
+        );
         $record = DB::table('stock_adjustment_requests as r')
             ->leftJoin('branches as b', 'b.id', '=', 'r.branch_id')
             ->leftJoin('users as u1', 'u1.id', '=', 'r.created_by')
