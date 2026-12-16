@@ -104,7 +104,18 @@ class FinanceController extends Controller
 
     public function supplierStatement(Request $r, int $id)
     {
-        Gate::authorize('purchases.view');
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('purchases.view')
+                || $user->can('suppliers.view')
+                || $user->can('supplier_payments.create')
+                || $user->can('supplier_payments.approve')
+                || $user->can('finance.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
         $purchase = Purchase::findOrFail($id);
         BranchAccess::ensure($r->user(), $purchase->branch_id);
         $paid = DB::table('supplier_payments')->where('purchase_id', $id)->where('status', 'approved')->sum('amount');
