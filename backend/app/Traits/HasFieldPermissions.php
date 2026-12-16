@@ -25,15 +25,15 @@ trait HasFieldPermissions
 
         // Check specific permissions (e.g. products.view_cost, inventory.view_cost)
         $prefix = strtolower($this->getPermissionPrefix());
-        if ($user->hasPermissionTo("{$prefix}.view_{$field}")) {
+        if ($user->can("{$prefix}.view_{$field}")) {
             return true;
         }
         if ($field === 'cost_price' || $field === 'average_cost') {
-            if ($user->hasPermissionTo('products.view_cost') || $user->hasPermissionTo('inventory.view_cost')) {
+            if ($user->can('products.view_cost') || $user->can('inventory.view_cost')) {
                 return true;
             }
         }
-        if ($field === 'wholesale_price' && $user->hasPermissionTo('pricing.view')) {
+        if ($field === 'wholesale_price' && $user->can('pricing.view')) {
             return true;
         }
 
