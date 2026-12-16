@@ -10,7 +10,7 @@ class ProductResource extends JsonResource
     public function toArray(Request $request): array
     {
         $user = $request->user();
-        $canViewCost = $user && ($user->hasRole('Super Administrator') || $user->hasPermissionTo('products.view_cost'));
+        $canViewCost = $user && ($user->hasRole('Super Administrator') || $user->can('products.view_cost'));
 
         return [
             'id' => $this->id,
