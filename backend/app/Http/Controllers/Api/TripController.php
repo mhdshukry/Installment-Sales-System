@@ -16,16 +16,34 @@ class TripController extends Controller
 {
     public function index(Request $r)
     {
-        Gate::authorize('trips.view');
-        $query = BranchAccess::query(Trip::query(), $r->user())
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('trips.view')
+                || $user->can('trips.manage')
+                || $user->can('trips.approve')
+                || $user->can('trips.operate')
+                || $user->can('inventory.investigate')
+                || $user->can('inventory.approve')
+                || $user->can('finance.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
+        $query = BranchAccess::query(Trip::query(), $user)
             ->with(['vehicle', 'route', 'warehouse', 'staff', 'manifest.product']);
         if ($r->filled('branch_id')) {
             $bId = $r->integer('branch_id');
-            BranchAccess::ensure($r->user(), $bId);
+            BranchAccess::ensure($user, $bId);
             $query->where('branch_id', $bId);
         }
-        if (! $r->user()->can('trips.manage')) {
-            $query->whereHas('staff', fn ($q) => $q->where('users.id', $r->user()->id));
+        $canViewAllBranchTrips = $user->can('trips.manage')
+            || $user->can('trips.approve')
+            || $user->can('inventory.approve')
+            || $user->can('inventory.investigate')
+            || $user->can('finance.view');
+        if (! $canViewAllBranchTrips) {
+            $query->whereHas('staff', fn ($q) => $q->where('users.id', $user->id));
         }
 
         $perPage = min(100, max(1, $r->integer('per_page', 50)));
@@ -37,7 +55,20 @@ class TripController extends Controller
 
     public function show(Request $r, int $id, TripService $service)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('trips.view')
+                || $user->can('trips.manage')
+                || $user->can('trips.approve')
+                || $user->can('trips.operate')
+                || $user->can('inventory.investigate')
+                || $user->can('inventory.approve')
+                || $user->can('finance.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
         $trip = Trip::with([
             'branch',
             'vehicle',
