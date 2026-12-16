@@ -38,11 +38,49 @@ class ResourceController extends Controller
         );
     }
 
+    private function authorizeResourceAction(Request $r, string $resource, string $permission, string $permAction): void
+    {
+        if ($permAction !== 'view') {
+            Gate::authorize($permission.'.'.$permAction);
+            return;
+        }
+
+        $user = $r->user();
+        $viewPermissionsByResource = [
+            'branches' => ['branches.view', 'reports.view', 'customers.view', 'customers.create', 'customers.update', 'sales.view', 'sales.create', 'finance.view', 'inventory.view', 'purchases.view', 'staff.view', 'installments.view', 'trips.view', 'warehouses.view', 'vehicles.view', 'routes.view', 'expenses.view', 'expenses.create', 'wallets.view', 'assets.view', 'users.view', 'users.create', 'users.update', 'pricing.view', 'pricing.configure', 'settings.view'],
+            'categories' => ['catalog.view', 'products.view', 'products.create', 'products.update', 'pricing.view', 'pricing.configure', 'sales.create', 'sales.view', 'purchases.view', 'purchases.create', 'quotations.view', 'quotations.create', 'pre_orders.view', 'pre_orders.create', 'inventory.view'],
+            'brands' => ['catalog.view', 'products.view', 'products.create', 'products.update', 'pricing.view', 'pricing.configure', 'sales.create', 'sales.view', 'purchases.view', 'purchases.create', 'quotations.view', 'quotations.create', 'pre_orders.view', 'pre_orders.create', 'inventory.view'],
+            'products' => ['products.view', 'products.create', 'products.update', 'catalog.view', 'sales.create', 'sales.view', 'purchases.view', 'purchases.create', 'inventory.view', 'inventory.transfer', 'inventory.adjust', 'inventory.approve', 'trips.operate', 'pricing.view', 'pricing.configure', 'installments.view', 'installments.create', 'quotations.view', 'quotations.create', 'pre_orders.view', 'pre_orders.create', 'warranties.view', 'warranties.create', 'service.view', 'service.create', 'returns.view', 'returns.create', 'reports.view'],
+            'warehouses' => ['warehouses.view', 'warehouses.create', 'warehouses.update', 'inventory.view', 'inventory.transfer', 'inventory.adjust', 'inventory.approve', 'purchases.view', 'purchases.create', 'trips.view', 'trips.manage', 'trips.approve', 'trips.operate', 'sales.create', 'sales.view', 'reports.view'],
+            'suppliers' => ['suppliers.view', 'suppliers.create', 'suppliers.update', 'purchases.view', 'purchases.create', 'supplier_payments.create', 'supplier_payments.approve', 'finance.view', 'reports.view'],
+            'staff' => ['staff.view', 'staff.create', 'staff.update', 'wallets.view', 'wallets.create', 'wallets.approve', 'assets.view', 'assets.create', 'assets.update', 'finance.view', 'finance.manage', 'trips.view', 'trips.manage', 'trips.approve', 'routes.view', 'service.view', 'service.create', 'service.update', 'reports.view'],
+            'vehicles' => ['vehicles.view', 'vehicles.create', 'vehicles.update', 'trips.view', 'trips.operate', 'trips.manage', 'trips.approve', 'expenses.view', 'expenses.create', 'reports.view'],
+            'routes' => ['routes.view', 'routes.create', 'routes.update', 'trips.view', 'trips.operate', 'trips.manage', 'trips.approve', 'reports.view'],
+            'guarantors' => ['installments.view', 'installments.create', 'installments.update', 'collections.create', 'sales.create', 'customers.view'],
+            'customers' => ['customers.view', 'customers.create', 'customers.update', 'customers.view_identity_number', 'sales.create', 'sales.view', 'installments.view', 'installments.create', 'collections.create', 'quotations.view', 'quotations.create', 'pre_orders.view', 'pre_orders.create', 'warranties.view', 'warranties.create', 'service.view', 'service.create', 'sms.view', 'sms.configure', 'reports.view'],
+            'expense_categories' => ['expenses.view', 'expenses.create', 'expenses.update', 'expenses.approve', 'reports.view'],
+            'expense-categories' => ['expenses.view', 'expenses.create', 'expenses.update', 'expenses.approve', 'reports.view'],
+        ];
+
+        $allowed = $viewPermissionsByResource[$resource] ?? [$permission.'.view'];
+        $authorized = false;
+        if ($user) {
+            foreach ($allowed as $perm) {
+                if ($user->can($perm)) {
+                    $authorized = true;
+                    break;
+                }
+            }
+        }
+
+        abort_unless($authorized, 403, 'This action is unauthorized.');
+    }
+
     private function query(Request $r, string $resource, string $action)
     {
         [$model, $permission, $scoped] = Resources::definitions()[$resource];
         $permAction = in_array($action, ['view', 'create', 'update']) ? $action : 'update';
-        Gate::authorize($permission.'.'.$permAction);
+        $this->authorizeResourceAction($r, $resource, $permission, $permAction);
         $query = $model::query();
         if ($scoped) {
             BranchAccess::query($query, $r->user());
@@ -64,7 +102,7 @@ class ResourceController extends Controller
             }
         }
         if ($resource === 'products') {
-            $query->with(['category', 'brand', 'taxRate', 'variantRecord.parent'])->withCount('variants');
+            $query->with(['category', 'brand', 'taxRate', 'variantRecord.parent.category', 'variantRecord.parent.brand'])->withCount('variants');
         }
         if (in_array($resource, ['categories', 'brands'])) {
             $query->withCount('products');
@@ -93,6 +131,10 @@ class ResourceController extends Controller
 
     public function index(Request $r, string $resource)
     {
+        if ($resource === 'products' && $r->boolean('catalog')) {
+            return $this->fastProductCatalog($r);
+        }
+
         $r->validate(['per_page' => 'sometimes|integer|min:1|max:100', 'search' => 'sometimes|string|max:100']);
         $query = $this->query($r, $resource, 'view');
         if ($r->filled('search')) {
@@ -167,8 +209,8 @@ class ResourceController extends Controller
             $user = $r->user();
             $canViewCost = $user && (
                 $user->hasRole('Super Administrator')
-                || $user->hasPermissionTo('products.view_cost')
-                || $user->hasPermissionTo('inventory.view_cost')
+                || $user->can('products.view_cost')
+                || $user->can('inventory.view_cost')
             );
             if ($canViewCost) {
                 $records->getCollection()->each->makeVisible(['cost_price', 'average_cost']);
@@ -200,8 +242,8 @@ class ResourceController extends Controller
             $user = $r->user();
             $canViewCost = $user && (
                 $user->hasRole('Super Administrator')
-                || $user->hasPermissionTo('products.view_cost')
-                || $user->hasPermissionTo('inventory.view_cost')
+                || $user->can('products.view_cost')
+                || $user->can('inventory.view_cost')
             );
             if ($canViewCost) {
                 $record->makeVisible(['cost_price', 'average_cost']);
@@ -294,8 +336,17 @@ class ResourceController extends Controller
 
     private function applyScopedProductMetrics(Request $r, iterable $products): void
     {
-        $items = collect($products)->filter()->values();
-        if ($items->isEmpty()) {
+        $items = [];
+        foreach ($products as $product) {
+            if (! $product) {
+                continue;
+            }
+            $items[] = $product;
+            if ($product->relationLoaded('variantRecord') && $product->variantRecord && $product->variantRecord->relationLoaded('parent') && $product->variantRecord->parent) {
+                $items[] = $product->variantRecord->parent;
+            }
+        }
+        if ($items === []) {
             return;
         }
 
@@ -311,7 +362,7 @@ class ResourceController extends Controller
             $branchIds = $user->branches()->pluck('branches.id')->map(fn ($id) => (int) $id)->all();
         }
 
-        $productIds = $items->pluck('id')->all();
+        $productIds = array_values(array_unique(array_map(fn ($p) => (int) $p->id, $items)));
         $stats = DB::table('stock_balances as sb')
             ->join('inventory_locations as l', 'l.id', '=', 'sb.inventory_location_id')
             ->whereIn('sb.product_id', $productIds)
@@ -335,6 +386,211 @@ class ResourceController extends Controller
                 $product->scopedAverageCost = number_format((float) ($product->cost_price ?? 0), 2, '.', '');
             }
         }
+    }
+
+    private function fastProductCatalog(Request $r)
+    {
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('products.view')
+                || $user->can('products.create')
+                || $user->can('products.update')
+                || $user->can('catalog.view')
+                || $user->can('sales.create')
+                || $user->can('sales.view')
+                || $user->can('purchases.view')
+                || $user->can('purchases.create')
+                || $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('trips.operate')
+                || $user->can('pricing.view')
+                || $user->can('pricing.configure')
+                || $user->can('installments.view')
+                || $user->can('installments.create')
+                || $user->can('quotations.view')
+                || $user->can('quotations.create')
+                || $user->can('pre_orders.view')
+                || $user->can('pre_orders.create')
+                || $user->can('warranties.view')
+                || $user->can('warranties.create')
+                || $user->can('service.view')
+                || $user->can('service.create')
+                || $user->can('returns.view')
+                || $user->can('returns.create')
+                || $user->can('reports.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
+        $r->validate([
+            'branch_id' => 'sometimes|integer',
+            'search' => 'sometimes|string|max:100',
+        ]);
+
+        $branchIds = null;
+        if ($r->filled('branch_id')) {
+            $bId = $r->integer('branch_id');
+            if ($user) {
+                BranchAccess::ensure($user, $bId);
+            }
+            $branchIds = [$bId];
+        } elseif ($user && ! $user->hasRole('Super Administrator')) {
+            $branchIds = $user->branches()->pluck('branches.id')->map(fn ($id) => (int) $id)->all();
+        }
+
+        $canViewCost = $user && (
+            $user->hasRole('Super Administrator')
+            || $user->can('products.view_cost')
+            || $user->can('inventory.view_cost')
+        );
+
+        $productsQuery = DB::table('products as p')
+            ->leftJoin('categories as c', 'c.id', '=', 'p.category_id')
+            ->leftJoin('brands as b', 'b.id', '=', 'p.brand_id')
+            ->select([
+                'p.id',
+                'p.category_id',
+                'c.name as category_name',
+                'p.brand_id',
+                'b.name as brand_name',
+                'p.sku',
+                'p.barcode',
+                'p.name',
+                'p.model_number',
+                'p.description',
+                'p.unit',
+                'p.cost_price',
+                'p.wholesale_price',
+                'p.cash_price',
+                'p.installment_price',
+                'p.reorder_level',
+                'p.serial_tracked',
+                'p.batch_tracked',
+                'p.warranty_period',
+                'p.tax_rate_id',
+                'p.active',
+                'p.pos_eligible',
+            ])
+            ->orderBy('p.id');
+
+        if ($r->filled('search')) {
+            $term = '%'.trim((string) $r->input('search')).'%';
+            $productsQuery->where('p.name', 'like', $term);
+        }
+
+        $rows = $productsQuery->get();
+
+        $stockStats = DB::table('stock_balances as sb')
+            ->join('inventory_locations as l', 'l.id', '=', 'sb.inventory_location_id')
+            ->when($branchIds !== null, fn ($q) => $q->whereIn('l.branch_id', $branchIds ?: [-1]))
+            ->groupBy('sb.product_id')
+            ->select([
+                'sb.product_id',
+                DB::raw('COALESCE(SUM(sb.quantity), 0) as total_qty'),
+                DB::raw('COALESCE(SUM(CASE WHEN sb.quantity > 0 THEN sb.quantity ELSE 0 END), 0) as pos_qty'),
+                DB::raw('COALESCE(SUM(CASE WHEN sb.quantity > 0 THEN sb.quantity * sb.average_cost ELSE 0 END), 0) as pos_val'),
+            ])
+            ->get()
+            ->keyBy('product_id');
+
+        $taxRates = DB::table('tax_rates')
+            ->get(['id', 'code', 'rate', 'inclusive', 'effective_from', 'effective_until', 'description'])
+            ->keyBy('id');
+
+        $variantCounts = DB::table('product_variants')
+            ->groupBy('parent_product_id')
+            ->selectRaw('parent_product_id, COUNT(*) as cnt')
+            ->pluck('cnt', 'parent_product_id');
+
+        $variantRecords = DB::table('product_variants as pv')
+            ->leftJoin('products as parent', 'parent.id', '=', 'pv.parent_product_id')
+            ->get([
+                'pv.id',
+                'pv.product_id',
+                'pv.parent_product_id',
+                'pv.attributes',
+                'parent.name as parent_name',
+                'parent.sku as parent_sku',
+            ])
+            ->keyBy('product_id');
+
+        $data = [];
+        foreach ($rows as $p) {
+            $st = $stockStats->get($p->id);
+            $stock = $st ? (float) $st->total_qty : 0.0;
+            $cashPrice = number_format((float) ($p->cash_price ?? 0), 2, '.', '');
+            $instVal = $p->installment_price !== null && (float) $p->installment_price > 0
+                ? (float) $p->installment_price
+                : ((float) $p->cash_price * 1.15);
+
+            $tr = $p->tax_rate_id ? $taxRates->get($p->tax_rate_id) : null;
+            $vr = $variantRecords->get($p->id);
+            $vrPayload = null;
+            if ($vr) {
+                $attrs = is_string($vr->attributes) ? json_decode($vr->attributes, true) : $vr->attributes;
+                $vrPayload = [
+                    'id' => (int) $vr->id,
+                    'product_id' => (int) $vr->product_id,
+                    'parent_product_id' => (int) $vr->parent_product_id,
+                    'attributes' => is_array($attrs) ? $attrs : [],
+                    'parent' => $vr->parent_product_id ? [
+                        'id' => (int) $vr->parent_product_id,
+                        'name' => $vr->parent_name,
+                        'sku' => $vr->parent_sku,
+                    ] : null,
+                ];
+            }
+
+            $item = [
+                'id' => (int) $p->id,
+                'category_id' => $p->category_id ? (int) $p->category_id : null,
+                'category_name' => $p->category_name,
+                'brand_id' => $p->brand_id ? (int) $p->brand_id : null,
+                'brand_name' => $p->brand_name,
+                'sku' => $p->sku,
+                'barcode' => $p->barcode,
+                'name' => $p->name,
+                'model_number' => $p->model_number,
+                'description' => $p->description,
+                'unit' => $p->unit,
+                'wholesale_price' => $p->wholesale_price !== null ? number_format((float) $p->wholesale_price, 2, '.', '') : null,
+                'cash_price' => $cashPrice,
+                'installment_price' => number_format($instVal, 2, '.', ''),
+                'reorder_level' => $p->reorder_level,
+                'serial_tracked' => (bool) $p->serial_tracked,
+                'batch_tracked' => (bool) $p->batch_tracked,
+                'warranty_period' => $p->warranty_period,
+                'tax_rate_id' => $p->tax_rate_id ? (int) $p->tax_rate_id : null,
+                'tax_rate' => $tr,
+                'active' => (bool) $p->active,
+                'pos_eligible' => (bool) $p->pos_eligible,
+                'stock' => $stock,
+                'variants_count' => (int) ($variantCounts->get($p->id) ?? 0),
+                'variant_record' => $vrPayload,
+            ];
+
+            if ($canViewCost) {
+                $item['cost_price'] = number_format((float) ($p->cost_price ?? 0), 2, '.', '');
+                $item['average_cost'] = ($st && (float) $st->pos_qty > 0)
+                    ? number_format((float) $st->pos_val / (float) $st->pos_qty, 2, '.', '')
+                    : $item['cost_price'];
+            }
+
+            $data[] = $item;
+        }
+
+        $total = count($data);
+
+        return response()->json([
+            'data' => $data,
+            'current_page' => 1,
+            'last_page' => 1,
+            'per_page' => $total,
+            'total' => $total,
+        ]);
     }
 
     public function store(ResourceRequest $r, string $resource, AuditService $audit)
@@ -531,9 +787,9 @@ class ResourceController extends Controller
                 $user = $r->user();
                 $canViewCost = $user && (
                     $user->hasRole('Super Administrator')
-                    || $user->hasPermissionTo('products.view_cost')
-                    || $user->hasPermissionTo('inventory.view_cost')
-                    || $user->hasPermissionTo('products.update_cost')
+                    || $user->can('products.view_cost')
+                    || $user->can('inventory.view_cost')
+                    || $user->can('products.update_cost')
                 );
                 if (!$canViewCost && $id) {
                     unset($data['cost_price']);
