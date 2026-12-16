@@ -21,7 +21,12 @@ class TripService
     public function access(User $actor, Trip $trip): void
     {
         BranchAccess::ensure($actor, $trip->branch_id);
-        abort_unless($actor->can('trips.manage') || $trip->staff()->whereKey($actor->id)->exists(), 403, 'Not assigned to this trip.');
+        $canViewBranchTrips = $actor->can('trips.manage')
+            || $actor->can('trips.approve')
+            || $actor->can('inventory.approve')
+            || $actor->can('inventory.investigate')
+            || $actor->can('finance.view');
+        abort_unless($canViewBranchTrips || $trip->staff()->whereKey($actor->id)->exists(), 403, 'Not assigned to this trip.');
     }
 
     public function create(User $actor, array $data): array
