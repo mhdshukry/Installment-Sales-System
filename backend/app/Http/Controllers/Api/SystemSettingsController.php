@@ -119,7 +119,8 @@ class SystemSettingsController extends Controller
 
     public function show(Request $request)
     {
-        Gate::authorize('settings.view');
+        // Active authenticated operators need system policies, prefixes, currency, and print settings across modules.
+        abort_unless($request->user() !== null, 401);
 
         $stored = DB::table('system_settings')->pluck('value', 'key')->all();
 
@@ -214,7 +215,8 @@ class SystemSettingsController extends Controller
 
     public function getCompanyProfile(Request $request)
     {
-        Gate::authorize('settings.view');
+        // Active authenticated operators need corporate letterhead, logo, and receipt branding across printouts.
+        abort_unless($request->user() !== null, 401);
 
         $company = DB::table('companies')->first();
         $settings = DB::table('system_settings')->pluck('value', 'key')->all();
