@@ -16,7 +16,12 @@ class DiscrepancyController extends Controller
 {
     public function all(Request $r)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('trips.view') || $user->can('inventory.investigate') || $user->can('inventory.approve') || $user->can('finance.view')),
+            403,
+            'This action is unauthorized.'
+        );
 
         $query = DB::table('trip_discrepancies as d')
             ->join('trips as t', 't.id', '=', 'd.trip_id')
@@ -60,7 +65,12 @@ class DiscrepancyController extends Controller
 
     public function show(Request $r, int $id)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('trips.view') || $user->can('inventory.investigate') || $user->can('inventory.approve') || $user->can('finance.view')),
+            403,
+            'This action is unauthorized.'
+        );
 
         $row = DB::table('trip_discrepancies as d')
             ->join('trips as t', 't.id', '=', 'd.trip_id')
@@ -146,7 +156,12 @@ class DiscrepancyController extends Controller
 
     public function index(Request $r, int $id)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('trips.view') || $user->can('inventory.investigate') || $user->can('inventory.approve') || $user->can('finance.view')),
+            403,
+            'This action is unauthorized.'
+        );
         $trip = Trip::findOrFail($id);
         app(TripService::class)->access($r->user(), $trip);
 
