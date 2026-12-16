@@ -41,9 +41,24 @@ class InstallmentController extends Controller
         }
     }
 
-    public function schemes()
+    private function authorizeAny(Request $r, string ...$permissions): void
     {
-        Gate::authorize('installments.view');
+        $user = $r->user();
+        $authorized = false;
+        if ($user) {
+            foreach ($permissions as $perm) {
+                if ($user->can($perm)) {
+                    $authorized = true;
+                    break;
+                }
+            }
+        }
+        abort_unless($authorized, 403, 'This action is unauthorized.');
+    }
+
+    public function schemes(Request $r)
+    {
+        $this->authorizeAny($r, 'installments.view', 'installments.create', 'installments.configure', 'sales.create', 'collections.create', 'quotations.view', 'quotations.create', 'pre_orders.view', 'pre_orders.create');
 
         $schemes = InstallmentScheme::with('versions')->orderBy('id')->paginate(50);
         $schemes->getCollection()->transform(function ($scheme) {
@@ -212,7 +227,7 @@ class InstallmentController extends Controller
 
     public function preview(Request $r, InstallmentCalculator $calculator)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'installments.create', 'sales.create');
         $data = $r->validate(['scheme_version_id' => 'required|integer|exists:installment_scheme_versions,id', 'principal' => 'required|numeric|gt:0|max:99999999|decimal:0,2', 'first_due_date' => 'required|date_format:Y-m-d']);
 
         return $calculator->calculate(Decimal::scaled((string) $data['principal']), InstallmentSchemeVersion::findOrFail($data['scheme_version_id'])->toArray(), $data['first_due_date']);
@@ -220,7 +235,7 @@ class InstallmentController extends Controller
 
     public function index(Request $r, InstallmentService $service)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'collections.create', 'collections.reverse', 'installments.adjust.create', 'installments.adjust.approve');
 
         $accountsQuery = BranchAccess::query(InstallmentAccount::query(), $r->user())
             ->with(['customer', 'schemeVersion.scheme', 'sale.items.product', 'schedules', 'branch']);
@@ -363,7 +378,7 @@ class InstallmentController extends Controller
 
     public function show(Request $r, int $id, InstallmentService $service)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'collections.create', 'collections.reverse', 'installments.adjust.create', 'installments.adjust.approve');
         $account = BranchAccess::query(InstallmentAccount::query(), $r->user())
             ->with([
                 'schedules',
@@ -662,7 +677,7 @@ class InstallmentController extends Controller
 
     public function payments(Request $r)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'collections.create', 'collections.reverse', 'finance.view');
 
         $query = \App\Models\InstallmentPayment::with(['account.customer', 'account.sale.items.product', 'account.branch', 'actor', 'reversal'])
             ->latest('id');
@@ -754,7 +769,7 @@ class InstallmentController extends Controller
 
     public function adjustments(Request $r)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'installments.adjust.create', 'installments.adjust.approve');
 
         $query = DB::table('installment_adjustments as a')
             ->join('installment_accounts as acc', 'acc.id', '=', 'a.installment_account_id')
@@ -838,7 +853,7 @@ class InstallmentController extends Controller
 
     public function adjustmentLines(int $id, InstallmentAdjustmentService $service)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny(request(), 'installments.view', 'installments.adjust.create', 'installments.adjust.approve');
         BranchAccess::query(InstallmentAccount::query(), request()->user())->whereKey($id)->firstOrFail();
 
         return $service->lines($id);
@@ -1059,7 +1074,7 @@ class InstallmentController extends Controller
 
     public function fieldCollections(Request $r)
     {
-        Gate::authorize('installments.view');
+        $this->authorizeAny($r, 'installments.view', 'collections.create');
 
         $data = $r->validate([
             'trip_id' => 'nullable|integer|exists:trips,id',
