@@ -7,7 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Gate};
 class PricingController extends Controller
 {
-    public function taxes(){Gate::authorize('pricing.view');return TaxRate::orderBy('code')->orderByDesc('effective_from')->paginate(50);}
+    public function taxes(Request $r){abort_unless($r->user()?->can('pricing.view') || $r->user()?->can('pricing.configure') || $r->user()?->can('products.view') || $r->user()?->can('products.create') || $r->user()?->can('products.update') || $r->user()?->can('sales.create'), 403, 'This action is unauthorized.');return TaxRate::orderBy('code')->orderByDesc('effective_from')->paginate(50);}
     public function tax(Request $r){abort_unless($r->user()?->can('pricing.configure') || $r->user()?->can('pricing.create'), 403, 'This action is unauthorized.');$data=$r->validate(['code'=>'required|string|max:30','rate'=>'required|numeric|between:0,100|decimal:0,4','inclusive'=>'required|boolean','effective_from'=>'required|date_format:Y-m-d','effective_until'=>'nullable|date_format:Y-m-d|after_or_equal:effective_from','description'=>'nullable|string|max:500']);return DB::transaction(function()use($r,$data){abort_if(TaxRate::where('code',$data['code'])->where('effective_from',$data['effective_from'])->exists(),409,'Tax version already exists.');$tax=TaxRate::create($data);app(AuditService::class)->record($r->user()->id,null,'pricing.tax.create','tax_rate',$tax->id,$data);return response()->json($tax,201);});}
     public function updateTax(Request $r, int $id){abort_unless($r->user()?->can('pricing.configure') || $r->user()?->can('pricing.update'), 403, 'This action is unauthorized.');$tax=TaxRate::findOrFail($id);$data=$r->validate(['rate'=>'sometimes|numeric|between:0,100|decimal:0,4','inclusive'=>'sometimes|boolean','effective_from'=>'sometimes|date_format:Y-m-d','effective_until'=>'nullable|date_format:Y-m-d|after_or_equal:effective_from','description'=>'nullable|string|max:500']);$tax->update($data);app(AuditService::class)->record($r->user()->id,null,'pricing.tax.update','tax_rate',$tax->id,$data);return response()->json($tax);}
     public function destroyTax(Request $r, int $id){abort_unless($r->user()?->can('pricing.configure') || $r->user()?->can('pricing.update'), 403, 'This action is unauthorized.');$tax=TaxRate::findOrFail($id);abort_if(Product::where('tax_rate_id',$id)->exists(),422,'Cannot delete a tax rate assigned to catalog products.');$tax->delete();app(AuditService::class)->record($r->user()->id,null,'pricing.tax.delete','tax_rate',$id);return response()->json(['message'=>'Tax rate deleted successfully.']);}
@@ -21,7 +21,28 @@ class PricingController extends Controller
         app(AuditService::class)->record($r->user()->id, null, 'products.variant.delete', 'product_variant', $variant, ['parent_product_id' => $product]);
         return response()->json(['message' => 'Variant link removed successfully.']);
     }
-    public function tracking(Request $r,int $location,int $product){Gate::authorize('inventory.view');$record=\App\Models\InventoryLocation::findOrFail($location);\App\Support\BranchAccess::ensure($r->user(),$record->branch_id);return app(\App\Services\TrackingService::class)->at($location,$product);}
+    public function tracking(Request $r, int $location, int $product)
+    {
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('inventory.view')
+                || $user->can('inventory.transfer')
+                || $user->can('inventory.adjust')
+                || $user->can('inventory.approve')
+                || $user->can('sales.create')
+                || $user->can('sales.view')
+                || $user->can('trips.operate')
+                || $user->can('trips.manage')
+                || $user->can('service.create')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
+        $record = \App\Models\InventoryLocation::findOrFail($location);
+        \App\Support\BranchAccess::ensure($user, $record->branch_id);
+        return app(\App\Services\TrackingService::class)->at($location, $product);
+    }
 
     /**
      * Universal POS scanner resolver: supports product barcodes, SKUs,
@@ -29,7 +50,12 @@ class PricingController extends Controller
      */
     public function posLookup(Request $r)
     {
-        Gate::authorize('sales.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('sales.create') || $user->can('sales.view') || $user->can('trips.operate') || $user->can('products.view')),
+            403,
+            'This action is unauthorized.'
+        );
         $data = $r->validate([
             'code' => 'required|string|max:150',
             'location_id' => 'nullable|integer|exists:inventory_locations,id',
