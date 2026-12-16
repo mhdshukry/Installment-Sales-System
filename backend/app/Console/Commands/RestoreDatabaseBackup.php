@@ -78,34 +78,18 @@ class RestoreDatabaseBackup extends Command
 
                 $pdo = new PDO('sqlite::memory:');
                 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+                $pdo->exec('PRAGMA foreign_keys = OFF;');
 
-                // Strip MySQL-specific directives when testing dump statements in SQLite
-                $cleanedSql = preg_replace('/\/\*![0-9]*[\s\S]*?\*\/;/', '', $sql);
-                $cleanedSql = preg_replace('/^\s*SET\s+[^;]+;\s*$/mi', '', $cleanedSql ?? $sql);
-                $cleanedSql = preg_replace('/^\s*(LOCK|UNLOCK)\s+TABLES[^;]*;\s*$/mi', '', $cleanedSql ?? '');
-                $cleanedSql = preg_replace('/\)\s*ENGINE\s*=\s*[^;]+;/i', ');', $cleanedSql ?? '');
+                $cleanedSql = str_contains($sql, '-- SQLite backup')
+                    ? $sql
+                    : $this->translateMysqlDumpToSqlite($sql);
 
-                $executedOk = false;
-                $tables = [];
-                try {
-                    $pdo->exec($cleanedSql);
-                    $stmt = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
-                    $tables = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
-                    $stmt = null;
-                    $executedOk = count($tables) > 0;
-                } catch (\Throwable $e) {
-                    // For MariaDB/MySQL dumps containing InnoDB/enum/key clauses incompatible with SQLite DDL,
-                    // verify non-empty valid DDL/DML structure and absence of truncation.
-                    preg_match_all('/CREATE\s+TABLE\s+[`"]?([A-Za-z0-9_]+)[`"]?\s*\(/i', $sql, $ddlMatches);
-                    $hasValidDdl = ! empty($ddlMatches[1]);
-                    $hasTerminatedStatements = preg_match('/;\s*$/m', trim($sql)) === 1;
-                    if (! $hasValidDdl || ! $hasTerminatedStatements || str_contains($sql, '-- SQLite backup')) {
-                        throw $e;
-                    }
-                    $executedOk = true;
-                }
+                $pdo->exec($cleanedSql);
+                $stmt = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
+                $tables = $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+                $stmt = null;
 
-                if (! $executedOk) {
+                if (count($tables) === 0) {
                     throw new \RuntimeException('No valid database tables found in backup archive.');
                 }
 
@@ -152,8 +136,17 @@ class RestoreDatabaseBackup extends Command
                 }
             } else {
                 $config = config('database.connections.mysql');
+                $binary = (string) config('backup.mysql_binary', 'mysql');
+                if ($binary === 'mysql' && DIRECTORY_SEPARATOR === '\\') {
+                    foreach (['D:\\xampp\\mysql\\bin\\mysql.exe', 'C:\\xampp\\mysql\\bin\\mysql.exe'] as $candidate) {
+                        if (is_file($candidate)) {
+                            $binary = $candidate;
+                            break;
+                        }
+                    }
+                }
                 $process = new Process([
-                    config('backup.mysql_binary', 'mysql'),
+                    $binary,
                     '--host=' . $config['host'],
                     '--port=' . $config['port'],
                     '--user=' . $config['username'],
@@ -175,5 +168,57 @@ class RestoreDatabaseBackup extends Command
             $this->error('Database restoration failed: ' . $e->getMessage());
             return self::FAILURE;
         }
+    }
+
+    /**
+     * Translate MariaDB/MySQL mysqldump SQL into executable SQLite DDL/DML for sandbox verification.
+     */
+    private function translateMysqlDumpToSqlite(string $sql): string
+    {
+        $sql = preg_replace('/^\s*DELIMITER\s+(?:;;|\$\$|\/\/)[\s\S]*?^\s*DELIMITER\s*;\s*$/mi', '', $sql) ?? $sql;
+        $sql = preg_replace('/^\s*DELIMITER\b.*$/mi', '', $sql) ?? $sql;
+        $sql = preg_replace('/\/\*![0-9]*[\s\S]*?\*\/;?/', '', $sql) ?? $sql;
+        $sql = preg_replace('/^\s*SET\s+[^;]+;\s*$/mi', '', $sql) ?? $sql;
+        $sql = preg_replace('/^\s*(LOCK|UNLOCK)\s+TABLES[^;]*;\s*$/mi', '', $sql) ?? $sql;
+        $sql = preg_replace('/^\s*(DROP|CREATE)\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\S+\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:SQL\s+SECURITY\s+\S+\s+)?VIEW\b[^;]*;\s*$/mi', '', $sql) ?? $sql;
+        $sql = preg_replace('/\)\s*ENGINE\s*=\s*[^;]+;/i', ');', $sql) ?? $sql;
+
+        // Normalize column definitions & indexes inside CREATE TABLE blocks
+        $sql = preg_replace_callback('/CREATE\s+TABLE\s+([`"]?[A-Za-z0-9_]+[`"]?)\s*\(([\s\S]*?)\)\s*;/i', function (array $matches) {
+            $tableName = $matches[1];
+            $body = $matches[2];
+            $body = preg_replace('/\b(?:enum|set)\s*\((?:[^()]|\([^)]*\))*\)/i', 'TEXT', $body) ?? $body;
+            $body = preg_replace('/\b(?:tinyint|smallint|mediumint|int|bigint)\(\d+\)/i', 'INTEGER', $body) ?? $body;
+            $body = preg_replace('/\bunsigned\b|\bzerofill\b|\bauto_increment(?:=\d+)?\b/i', '', $body) ?? $body;
+            $body = preg_replace('/\bCHARACTER\s+SET\s+[A-Za-z0-9_]+\b/i', '', $body) ?? $body;
+            $body = preg_replace('/\bCOLLATE\s+[A-Za-z0-9_]+\b/i', '', $body) ?? $body;
+            $body = preg_replace('/\bON\s+UPDATE\s+current_timestamp(?:\(\d*\))?/i', '', $body) ?? $body;
+            $body = preg_replace('/\bcurrent_timestamp\(\d*\)/i', 'CURRENT_TIMESTAMP', $body) ?? $body;
+            $body = preg_replace('/\bCHECK\s*\(\s*json_valid\s*\([^)]+\)\s*\)/i', '', $body) ?? $body;
+            $body = preg_replace('/\bCOMMENT\s+\'(?:\'\'|\\\\\'|[^\'])*\'/i', '', $body) ?? $body;
+            $body = preg_replace('/\bUSING\s+(?:BTREE|HASH)\b/i', '', $body) ?? $body;
+            $body = preg_replace('/\bUNIQUE\s+KEY\s+[`"]?[A-Za-z0-9_]+[`"]?\s*\(/i', 'UNIQUE (', $body) ?? $body;
+
+            $keptLines = [];
+            foreach (preg_split('/\r?\n/', $body) ?: [] as $line) {
+                $trimmed = trim($line);
+                if ($trimmed === '') {
+                    continue;
+                }
+                if (preg_match('/^(?:FULLTEXT\s+|SPATIAL\s+)?KEY\s+[`"]?[A-Za-z0-9_]+[`"]?\s*\(/i', $trimmed)) {
+                    continue;
+                }
+                $keptLines[] = $trimmed;
+            }
+            $joined = implode("\n", $keptLines);
+            $joined = preg_replace('/,\s*$/', '', $joined) ?? $joined;
+
+            return "CREATE TABLE {$tableName} (\n{$joined}\n);";
+        }, $sql) ?? $sql;
+
+        // Convert mysqldump backslash escapes inside string literals into SQLite escapes
+        $sql = str_replace(["\\'", '\\"', "\\r", "\\n"], ["''", '"', "\r", "\n"], $sql);
+
+        return $sql;
     }
 }
