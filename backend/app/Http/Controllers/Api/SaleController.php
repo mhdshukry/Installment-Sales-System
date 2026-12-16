@@ -17,7 +17,19 @@ class SaleController extends Controller
 {
     public function index(Request $r)
     {
-        Gate::authorize('sales.view');
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('sales.view')
+                || $user->can('returns.view')
+                || $user->can('returns.create')
+                || $user->can('warranties.view')
+                || $user->can('warranties.create')
+                || $user->can('finance.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
 
         $r->validate([
             'date_from' => 'nullable|date_format:Y-m-d',
@@ -110,7 +122,19 @@ class SaleController extends Controller
 
     public function show(Request $r, int $id)
     {
-        Gate::authorize('sales.view');
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('sales.view')
+                || $user->can('returns.view')
+                || $user->can('returns.create')
+                || $user->can('warranties.view')
+                || $user->can('warranties.create')
+                || $user->can('finance.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
 
         $r->validate([
             'date_from' => 'nullable|date_format:Y-m-d',
@@ -131,7 +155,12 @@ class SaleController extends Controller
 
     public function heldCarts(Request $r)
     {
-        Gate::authorize('sales.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('sales.create') || $user->can('sales.view')),
+            403,
+            'This action is unauthorized.'
+        );
 
         $r->validate([
             'date_from' => 'nullable|date_format:Y-m-d',
