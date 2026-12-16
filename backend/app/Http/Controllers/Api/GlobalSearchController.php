@@ -39,7 +39,7 @@ class GlobalSearchController extends Controller
                     'type'     => 'Product',
                     'title'    => $p->name,
                     'subtitle' => "SKU: {$p->sku} | Price: Rs. " . number_format((float) $p->cash_price) . ($p->barcode ? " | Barcode: {$p->barcode}" : ''),
-                    'path'     => "/inventory/products/{$p->id}",
+                    'path'     => ($user->can('products.view') || $user->hasRole('Super Administrator')) ? "/inventory/products/{$p->id}" : '/pos',
                 ];
             }
         }
@@ -58,8 +58,10 @@ class GlobalSearchController extends Controller
                     'id'       => "cust-{$c->id}",
                     'type'     => 'Customer',
                     'title'    => $c->name,
-                    'subtitle' => "NIC: {$c->identity_number} | Phone: {$c->phone}",
-                    'path'     => "/customers/{$c->id}",
+                    'subtitle' => ($user->can('customers.view') || $user->hasRole('Super Administrator'))
+                        ? "NIC: {$c->identity_number} | Phone: {$c->phone}"
+                        : "Phone: {$c->phone}",
+                    'path'     => ($user->can('customers.view') || $user->hasRole('Super Administrator')) ? "/customers/{$c->id}" : '/pos',
                 ];
             }
         }
@@ -79,7 +81,7 @@ class GlobalSearchController extends Controller
                     'type'     => 'Vehicle',
                     'title'    => $v->registration_number,
                     'subtitle' => trim("{$v->make} {$v->model}") . ($v->type ? " | {$v->type}" : ''),
-                    'path'     => "/vehicles/{$v->id}",
+                    'path'     => ($user->can('vehicles.view') || $user->hasRole('Super Administrator')) ? "/vehicles/{$v->id}" : '/trips',
                 ];
             }
         }
