@@ -317,9 +317,9 @@ class ProductBulkController extends Controller
                 $user = $actor;
                 $canViewCost = $user && (
                     $user->hasRole('Super Administrator')
-                    || $user->hasPermissionTo('products.view_cost')
-                    || $user->hasPermissionTo('inventory.view_cost')
-                    || $user->hasPermissionTo('products.update_cost')
+                    || $user->can('products.view_cost')
+                    || $user->can('inventory.view_cost')
+                    || $user->can('products.update_cost')
                 );
 
                 // Cache categories & brands case-insensitively
@@ -804,23 +804,33 @@ class ProductBulkController extends Controller
         ];
     }
 
+    private function ensureShowroomLocation(InventoryLocation $loc): InventoryLocation
+    {
+        $wh = $loc->warehouse ?? ($loc->warehouse_id ? Warehouse::find($loc->warehouse_id) : null);
+        if ($wh && $wh->isReserveWarehouse()) {
+            throw new \RuntimeException("Bulk upload stock must be received into a Showroom first ('{$loc->name}' is a Warehouse). Transfer to Warehouse after approval.");
+        }
+
+        return $loc;
+    }
+
     private function resolveLocation($actor, array $item): InventoryLocation
     {
         if (! empty($item['location_id'])) {
-            $loc = InventoryLocation::where('type', 'warehouse')->find((int) $item['location_id']);
+            $loc = InventoryLocation::with('warehouse')->where('type', 'warehouse')->find((int) $item['location_id']);
             if (! $loc) {
-                throw new \RuntimeException('Selected inventory location is not a valid warehouse.');
+                throw new \RuntimeException('Selected inventory location is not a valid fixed location.');
             }
 
-            return $loc;
+            return $this->ensureShowroomLocation($loc);
         }
 
         if (! empty($item['warehouse_id'])) {
-            $loc = InventoryLocation::where('type', 'warehouse')
+            $loc = InventoryLocation::with('warehouse')->where('type', 'warehouse')
                 ->where('warehouse_id', (int) $item['warehouse_id'])
                 ->first();
             if ($loc) {
-                return $loc;
+                return $this->ensureShowroomLocation($loc);
             }
         }
 
@@ -830,27 +840,39 @@ class ProductBulkController extends Controller
                 ->orWhereRaw('UPPER(name) = ?', [mb_strtoupper($code)])
                 ->first();
             if ($warehouse) {
-                $loc = InventoryLocation::where('type', 'warehouse')->where('warehouse_id', $warehouse->id)->first();
+                $loc = InventoryLocation::with('warehouse')->where('type', 'warehouse')->where('warehouse_id', $warehouse->id)->first();
                 if ($loc) {
-                    return $loc;
+                    return $this->ensureShowroomLocation($loc);
                 }
             }
-            $loc = InventoryLocation::where('type', 'warehouse')->whereRaw('UPPER(name) = ?', [mb_strtoupper($code)])->first();
+            $loc = InventoryLocation::with('warehouse')->where('type', 'warehouse')->whereRaw('UPPER(name) = ?', [mb_strtoupper($code)])->first();
             if ($loc) {
-                return $loc;
+                return $this->ensureShowroomLocation($loc);
             }
-            throw new \RuntimeException("Warehouse '{$code}' not found.");
+            throw new \RuntimeException("Showroom '{$code}' not found.");
         }
 
-        $query = InventoryLocation::where('type', 'warehouse');
+        $query = InventoryLocation::with('warehouse')
+            ->join('warehouses as w', 'w.id', '=', 'inventory_locations.warehouse_id')
+            ->where('inventory_locations.type', 'warehouse')
+            ->where('w.active', true)
+            ->select('inventory_locations.*');
         if (! $actor->hasRole('Super Administrator')) {
-            $query->whereIn('branch_id', $actor->branches()->select('branches.id'));
+            $query->whereIn('inventory_locations.branch_id', $actor->branches()->select('branches.id'));
         }
-        $fallback = $query->orderBy('id')->first();
+        $fallback = (clone $query)
+            ->whereIn('w.warehouse_type', ['showroom', 'branch_store'])
+            ->orderBy('inventory_locations.id')
+            ->first()
+            ?? $query->where(function ($q) {
+                $q->whereNull('w.warehouse_type')
+                    ->orWhereNotIn('w.warehouse_type', ['warehouse', 'central_hub']);
+            })->orderBy('inventory_locations.id')->first();
+
         if (! $fallback) {
-            throw new \RuntimeException('No active warehouse location found for your branch.');
+            throw new \RuntimeException('No active Showroom location found for your branch.');
         }
 
-        return $fallback;
+        return $this->ensureShowroomLocation($fallback);
     }
 }
