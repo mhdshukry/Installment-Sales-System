@@ -312,7 +312,12 @@ class PendingInstallmentSaleController extends Controller
 
     public function confirm(Request $r, int $id, SaleService $saleService, OrderService $orderService, AuditService $audit)
     {
-        Gate::authorize('sales.create');
+        $actor = $r->user();
+        abort_unless(
+            $actor && ($actor->can('sales.create') || $actor->can('collections.create')),
+            403,
+            'This action is unauthorized.'
+        );
         Gate::authorize('installments.create');
 
         $data = $r->validate([
