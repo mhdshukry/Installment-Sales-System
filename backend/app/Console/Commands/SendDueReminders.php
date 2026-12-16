@@ -106,11 +106,15 @@ class SendDueReminders extends Command
                     (int) $row->customer_id,
                     'installment_upcoming_reminder',
                     [
+                        'name' => $row->customer_name,
                         'customer_name' => $row->customer_name,
+                        'account' => $row->agreement_no,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
-                        'amount_due' => (float) $row->outstanding,
+                        'amount' => number_format((float) $row->outstanding, 2),
+                        'amount_due' => number_format((float) $row->outstanding, 2),
                         'due_date' => $row->due_date,
+                        'support_phone' => $supportPhone,
                     ]
                 );
             }
@@ -127,11 +131,15 @@ class SendDueReminders extends Command
                     (int) $row->customer_id,
                     'installment_due_today',
                     [
+                        'name' => $row->customer_name,
                         'customer_name' => $row->customer_name,
+                        'account' => $row->agreement_no,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
-                        'amount_due' => (float) $row->outstanding,
+                        'amount' => number_format((float) $row->outstanding, 2),
+                        'amount_due' => number_format((float) $row->outstanding, 2),
                         'due_date' => $row->due_date,
+                        'support_phone' => $supportPhone,
                     ]
                 );
             }
@@ -157,12 +165,16 @@ class SendDueReminders extends Command
                     'overdue',
                     array_filter([
                         'phone' => $row->customer_phone,
+                        'name' => $row->customer_name,
                         'customer_name' => $row->customer_name,
+                        'account' => $row->agreement_no,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
                         'overdue_days' => $graceDays,
-                        'amount_due' => (float) $row->outstanding,
+                        'amount' => number_format((float) $row->outstanding, 2),
+                        'amount_due' => number_format((float) $row->outstanding, 2),
                         'due_date' => $row->due_date,
+                        'support_phone' => $supportPhone,
                         'message' => $renderedMessage,
                     ], fn ($v) => $v !== null)
                 );
@@ -181,12 +193,16 @@ class SendDueReminders extends Command
                     'overdue',
                     [
                         'phone' => $row->customer_phone,
+                        'name' => $row->customer_name,
                         'customer_name' => $row->customer_name,
+                        'account' => $row->agreement_no,
                         'agreement_no' => $row->agreement_no,
                         'schedule_no' => $row->number,
                         'overdue_days' => $escalateDays,
-                        'amount_due' => (float) $row->outstanding,
+                        'amount' => number_format((float) $row->outstanding, 2),
+                        'amount_due' => number_format((float) $row->outstanding, 2),
                         'due_date' => $row->due_date,
+                        'support_phone' => $supportPhone,
                         'escalated_guarantor_alert' => true,
                     ]
                 );
@@ -201,8 +217,8 @@ class SendDueReminders extends Command
             [
                 ['Tier 1: 3-Day Upcoming Reminder', $in3Days, $upcoming->count(), $enqueuedUpcoming],
                 ['Tier 2: Due Today Notice', $today, $dueToday->count(), $enqueuedDueToday],
-                ['Tier 3: 7-Day Overdue Arrears Notice', $overdue7Days, $overdue7->count(), $enqueuedOverdue7],
-                ['Tier 4: 14-Day Overdue & Guarantor Escalation', $overdue14Days, $overdue14->count(), $enqueuedOverdue14],
+                ["Tier 3: {$graceDays}-Day Overdue Arrears Notice", $overdueGrace, $overdue7->count(), $enqueuedOverdue7],
+                ["Tier 4: {$escalateDays}-Day Overdue & Guarantor Escalation", $overdueEscalation, $overdue14->count(), $enqueuedOverdue14],
             ]
         );
 
