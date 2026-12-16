@@ -1376,7 +1376,59 @@ class ReportController extends Controller
 
     private function query(Request $r, string $type)
     {
-        Gate::authorize('reports.view');
+        if (in_array($type, ['dues', 'arrears'], true)) {
+            $user = $r->user();
+            abort_unless(
+                $user && (
+                    $user->can('reports.view')
+                    || $user->can('installments.view')
+                    || $user->can('collections.create')
+                ),
+                403,
+                'This action is unauthorized.'
+            );
+        } elseif ($type === 'stock') {
+            $user = $r->user();
+            abort_unless(
+                $user && (
+                    $user->can('reports.view')
+                    || $user->can('inventory.view')
+                    || $user->can('inventory.transfer')
+                    || $user->can('inventory.adjust')
+                    || $user->can('inventory.approve')
+                    || $user->can('warehouses.view')
+                ),
+                403,
+                'This action is unauthorized.'
+            );
+        } elseif (in_array($type, ['staff-wallets', 'wallets'], true)) {
+            $user = $r->user();
+            abort_unless(
+                $user && (
+                    $user->can('reports.view')
+                    || $user->can('wallets.view')
+                    || $user->can('wallets.create')
+                    || $user->can('wallets.approve')
+                ),
+                403,
+                'This action is unauthorized.'
+            );
+        } elseif ($type === 'reconciliation') {
+            $user = $r->user();
+            abort_unless(
+                $user && (
+                    $user->can('reports.view')
+                    || $user->can('inventory.investigate')
+                    || $user->can('inventory.approve')
+                    || $user->can('trips.view')
+                    || $user->can('inventory.view')
+                ),
+                403,
+                'This action is unauthorized.'
+            );
+        } else {
+            Gate::authorize('reports.view');
+        }
         $data = $r->validate([
             'branch_id' => 'nullable|integer|exists:branches,id',
             'from' => 'nullable|date_format:Y-m-d',
@@ -1706,7 +1758,7 @@ class ReportController extends Controller
             ? DB::table('trip_staff as ts')
                 ->join('users as u', 'u.id', '=', 'ts.user_id')
                 ->whereIn('ts.trip_id', $saleTripIds)
-                ->orderByDesc('ts.id')
+                ->orderByDesc('ts.user_id')
                 ->pluck('u.name', 'ts.trip_id')
                 ->all()
             : [];
@@ -1818,7 +1870,18 @@ class ReportController extends Controller
     }
     public function posRegisterClose(Request $r)
     {
-        Gate::authorize('reports.view');
+        $user = $r->user();
+        abort_unless(
+            $user && (
+                $user->can('reports.view')
+                || $user->can('finance.view')
+                || $user->can('finance.manage')
+                || $user->can('sales.create')
+                || $user->can('sales.view')
+            ),
+            403,
+            'This action is unauthorized.'
+        );
         $data = $r->validate([
             'branch_id' => 'nullable|integer|exists:branches,id',
             'date' => 'nullable|date_format:Y-m-d',
