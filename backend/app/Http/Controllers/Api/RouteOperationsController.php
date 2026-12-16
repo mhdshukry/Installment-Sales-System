@@ -18,7 +18,12 @@ class RouteOperationsController extends Controller
 {
     public function visits(Request $r, int $id, TripService $service)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('trips.view') || $user->can('trips.operate') || $user->can('trips.manage') || $user->can('trips.approve') || $user->can('gps.view')),
+            403,
+            'This action is unauthorized.'
+        );
         $trip = Trip::findOrFail($id);
         $service->access($r->user(), $trip);
         return DB::table('trip_stop_visits')->where('trip_id', $id)->get(['stop_key', 'visited', 'outcome']);
@@ -26,7 +31,12 @@ class RouteOperationsController extends Controller
 
     public function saveVisit(Request $r, int $id, TripService $service)
     {
-        Gate::authorize('trips.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('trips.view') || $user->can('trips.operate') || $user->can('trips.manage') || $user->can('trips.approve')),
+            403,
+            'This action is unauthorized.'
+        );
         $data = $r->validate(['stop_key' => 'required|string|max:100', 'visited' => 'required|boolean', 'outcome' => 'nullable|required_if:visited,true|string|max:1000']);
         return DB::transaction(function () use ($r, $id, $service, $data) {
             $trip = Trip::whereKey($id)->lockForUpdate()->firstOrFail();
@@ -43,7 +53,12 @@ class RouteOperationsController extends Controller
     }
     public function stops(Request $r, int $route)
     {
-        Gate::authorize('routes.view');
+        $user = $r->user();
+        abort_unless(
+            $user && ($user->can('routes.view') || $user->can('routes.create') || $user->can('routes.update') || $user->can('trips.view') || $user->can('trips.operate') || $user->can('trips.manage') || $user->can('trips.approve')),
+            403,
+            'This action is unauthorized.'
+        );
         $record = DeliveryRoute::findOrFail($route);
         BranchAccess::ensure($r->user(), $record->branch_id);
 
