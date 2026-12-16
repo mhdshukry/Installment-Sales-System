@@ -49,8 +49,8 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
-        // API rate limiting: 120 requests per minute per authenticated user
-        RateLimiter::for('api', fn (Request $request) => Limit::perMinute(120)->by($request->user()?->id ?: $request->ip())->response(function () {
+        // API rate limiting: 600 requests per minute per authenticated user
+        RateLimiter::for('api', fn (Request $request) => Limit::perMinute(600)->by($request->user()?->id ?: $request->ip())->response(function () {
             return response()->json([
                 'message' => 'API rate limit exceeded. Please slow down your requests.',
                 'retry_after' => 60,
